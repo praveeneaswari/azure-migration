@@ -1,0 +1,38 @@
+# --- Python ---
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# --- Terraform ---
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars.backup
+crash.log
+crash.*.log
+tfplan
+plan.json
+
+# --- Bicep / ARM ---
+*.json.bak
+
+# --- Pipeline artefacts (never commit) ---
+sbom*.cdx.json
+zap-report.*
+*.zip
+
+# --- Secrets (belt and braces — gitleaks is the real gate) ---
+*.pem
+*.key
+.env
+.env.*
+kubeconfig*
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

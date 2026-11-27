@@ -1,0 +1,132 @@
+// connectivity.bicep — S2S VPN gateway (ExpressRoute-ready). Mirrors
+// infra/terraform/modules/connectivity (docs/02 §5).
+
+targetScope = 'resourceGroup'
+
+param namePrefix string
+param location string
+param tags object
+param gatewaySubnetId string
+
+@allowed(['vpn', 'expressroute'])
+param mode string = 'vpn'
+
+param vpnGwSku string = 'VpnGw1'
+param onpremCidrs array
+
+// On-prem endpoints — placeholders; confirm with network team.
+param onpremGatewayIps array = ['203.0.113.10', '203.0.113.11']
+param onpremAsn int = 65001
+param bgpPeerIp string = '10.255.255.1'
+
+var activeActive = length(onpremGatewayIps) > 1 && vpnGwSku == 'VpnGw2'
+
+// --- Public IPs -------------------------------------------------------------
+resource pip0 'Microsoft.Network/publicIPAddresses@2024-05-01' = {
+  name: 'pip-${namePrefix}-vpngw-0'
+  location: location
+  tags: tags
+  sku: { name: 'Standard' }
+  properties: { publicIPAllocationMethod: 'Static' }
+}
+
+resource pip1 'Microsoft.Network/publicIPAddresses@2024-05-01' = if (activeActive) {
+  name: 'pip-${namePrefix}-vpngw-1'
+  location: location
+  tags: tags
+  sku: { name: 'Standard' }
+  properties: { publicIPAllocationMethod: 'Static' }
+}
+
+// --- VPN Gateway ------------------------------------------------------------
+resource vpngw 'Microsoft.Network/virtualNetworkGateways@2024-05-01' = {
+  name: 'vgw-${namePrefix}-hub'
+  location: location
+  tags: tags
+  properties: {
+    gatewayType: 'Vpn'
+    vpnType: 'RouteBased'
+    sku: { name: vpnGwSku, tier: vpnGwSku }
+    enableBgp: true
+    activeActive: activeActive
+    ipConfigurations: concat(
+      [
+        {
+          name: 'gw-ipconfig-0'
+          properties: {
+            publicIPAddress: { id: pip0.id }
+            subnet: { id: gatewaySubnetId }
+          }
+        }
+      ],
+      activeActive
+        ? [
+            {
+              name: 'gw-ipconfig-1'
+              properties: {
+                publicIPAddress: { id: pip1!.id }
+                subnet: { id: gatewaySubnetId }
+              }
+            }
+          ]
+        : []
+    )
+    bgpSettings: { asn: 65515 }
+  }
+}
+
+// --- Local network gateways + connections ----------------------------------
+
+resource lgw 'Microsoft.Network/localNetworkGateways@2024-05-01' = [for (ip, i) in onpremGatewayIps: {
+  name: 'lgw-${namePrefix}-dc-${i}'
+  location: location
+  tags: tags
+  properties: {
+    gatewayIpAddress: ip
+    localNetworkAddressSpace: {
+      addressPrefixes: [onpremCidrs[i % length(onpremCidrs)]]
+    }
+    bgpSettings: {
+      asn: onpremAsn
+      bgpPeeringAddress: bgpPeerIp
+    }
+  }
+}]
+
+resource conns 'Microsoft.Network/connections@2024-05-01' = [for (ip, i) in onpremGatewayIps: {
+  name: 'con-${namePrefix}-dc-${i}'
+  location: location
+  tags: tags
+  properties: {
+    connectionType: 'IPsec'
+    virtualNetworkGateway1: { id: vpngw.id }
+    localNetworkGateway2: { id: lgw[i].id }
+    connectionProtocol: 'IKEv2'
+    enableBgp: true
+    usePolicyBasedTrafficSelectors: false
+    // Shared key: set post-deploy from Key Vault via pipeline (sensitive)
+    sharedKey: 'replace-via-pipeline-${i}'
+  }
+}]
+
+// --- ExpressRoute-ready -----------------------------------------------------
+// To upgrade later (docs/02 §5): add alongside the VPN gateway in the same
+// GatewaySubnet (coexistence supported):
+//
+// resource erCircuit 'Microsoft.Network/expressRouteCircuits@2024-05-01' = {
+//   name: 'erc-${namePrefix}'
+//   location: location
+//   sku: { name: 'Standard', tier: 'Standard' }
+//   properties: {
+//     bandwidthInMbps: 1000
+//     peeringLocation: '<fill>'
+//     serviceProviderName: '<fill>'
+//   }
+// }
+//
+// resource erGw 'Microsoft.Network/virtualNetworkGateways@2024-05-01' = {
+//   ... gatewayType: 'ExpressRoute', sku: { name: 'ErGw1AZ', tier: 'ErGw1AZ' }
+// }
+
+output gatewayId string = vpngw.id
+output connectionIds array = [for c in conns: c.id]

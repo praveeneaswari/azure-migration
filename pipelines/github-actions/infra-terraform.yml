@@ -1,0 +1,201 @@
+# ---------------------------------------------------------------------------
+# infra-terraform.yml — GitHub Actions twin of AzDO P1 (docs/04 §3)
+# PR: fmt → validate → tflint → Checkov → Trivy config → gitleaks →
+#     plan + OPA policy (OIDC login — no stored secrets)
+# Merge: dev auto, uat/prod via GitHub Environments with protection rules
+# ---------------------------------------------------------------------------
+
+name: 'P1 — Terraform platform'
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'infra/terraform/**'
+  push:
+    branches: [main]
+    paths:
+      - 'infra/terraform/**'
+
+permissions:
+  id-token: write # OIDC federated credential
+  contents: read
+  pull-requests: write # plan comment
+
+env:
+  TF_VERSION: '1.9.8'
+  TF_DIR: infra/terraform/root
+
+jobs:
+  validate:
+    name: 'fmt · validate · tflint · Checkov · Trivy · gitleaks'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: terraform fmt -check
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform validate
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - name: tflint
+        uses: terraform-linters/tflint-action@v3
+        with:
+          tflint_args: --recursive
+
+      # IaC SAST — any HIGH blocks the PR (docs/05 §1)
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra/terraform
+          framework: terraform
+          soft_fail: false
+          output_format: cli
+
+      - name: Trivy config
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: infra/terraform
+          exit-code: '1'
+          severity: HIGH,CRITICAL
+          trivy-config: security/trivy.yaml
+
+      # Secrets in code — blocks the PR (docs/05 §1)
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: security/gitleaks.toml
+
+  plan:
+    name: 'plan + OPA policy'
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      # OIDC login — no client secrets stored anywhere (docs/04 §6)
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: detect target env from changed files
+        id: env
+        run: |
+          CHANGED=$(git diff --name-only origin/${{ github.base_ref || 'main' }} HEAD -- 'infra/terraform/root/envs/' || true)
+          ENV=$(echo "$CHANGED" | grep -oE '(dev|uat|prod)\.tfvars' | head -1 | sed 's/.tfvars//')
+          echo "env=${ENV:-dev}" >> "$GITHUB_OUTPUT"
+
+      - name: terraform plan
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform init -input=false
+          terraform plan \
+            -var-file=envs/${{ steps.env.outputs.env }}.tfvars \
+            -out=tfplan \
+            -input=false
+          terraform show -json tfplan > plan.json
+
+      # OPA/Conftest — fail-closed plan policy (docs/05 §1)
+      - name: OPA plan policy
+        uses: open-policy-agent/conftest-action@v1
+        with:
+          policy: security/conftest/policy.rego
+          files: ${{ env.TF_DIR }}/plan.json
+
+      - name: PR comment with plan
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { execSync } = require('child_process');
+            const plan = execSync(`terraform -chdir=${{ env.TF_DIR }} show -json tfplan`).toString();
+            github.rest.pulls.createReviewComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+              path: 'infra/terraform/root/main.tf',
+              body: '### terraform plan\n```json\n' + plan.slice(0, 60000) + '\n```',
+              commit_id: context.payload.pull_request.head.sha
+            });
+
+  apply-dev:
+    name: 'apply → dev'
+    needs: plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: lz-dev # no protection rules — auto (docs/04 §2)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: apply dev
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform init -input=false
+          terraform apply -auto-approve -var-file=envs/dev.tfvars
+
+  apply-uat:
+    name: 'apply → uat'
+    needs: apply-dev
+    runs-on: ubuntu-latest
+    environment: lz-uat # required reviewers: 1 (docs/04 §2)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: apply uat
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform init -input=false
+          terraform apply -auto-approve -var-file=envs/uat.tfvars
+
+  apply-prod:
+    name: 'apply → prod'
+    needs: apply-uat
+    runs-on: ubuntu-latest
+    environment: lz-prod # required reviewers: 2 (docs/04 §2)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: apply prod
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform init -input=false
+          terraform apply -auto-approve -var-file=envs/prod.tfvars

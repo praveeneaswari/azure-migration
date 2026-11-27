@@ -1,0 +1,80 @@
+# app.yaml — Container Apps manifest (docs/03 Option B, pipeline target=aca)
+# The pipeline (or `az containerapp create`) deploys this; IMAGE_PLACEHOLDER
+# is replaced with the signed digest. Container Apps runs inside the VNet-
+# injected environment (internal ingress, App Gateway fronts it).
+# ---------------------------------------------------------------------------
+apiVersion: microsoft.env.revision.keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: sample-app
+  namespace: app
+spec:
+  scaleTargetRef:
+    name: sample-app
+  minReplicaCount: 0 # dev scales to zero (docs/03 §2); uat/prod = 1
+  maxReplicaCount: 10
+  triggers:
+    - type: http
+      metadata:
+        concurrentRequests: "50"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sample-app
+  namespace: app
+  labels:
+    app.kubernetes.io/name: sample-app
+    app.kubernetes.io/managed-by: azure-pipelines
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sample-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sample-app
+        app.kubernetes.io/version: "TAG_PLACEHOLDER"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: IMAGE_PLACEHOLDER
+          ports:
+            - containerPort: 8080
+          env:
+            - name: APP_ENV
+              value: "dev"
+            # Secrets via Key Vault references (docs/05 §1) — no inline values
+            - name: APPINSIGHTS_CONNECTIONSTRING
+              valueFrom:
+                secretKeyRef:
+                  name: app-insights
+                  key: connectionstring
+                  optional: true
+          resources:
+            requests:
+              cpu: "0.25"
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+# Container Apps ingress is configured on the ContainerApp resource itself
+# (az containerapp ingress / ACA YAML schema) — this Deployment mirrors the
+# container spec for GitOps review; the platform resource is authoritative:
+#
+#   az containerapp ingress internal \
+#     --name ca-nw-dev-app --resource-group rg-nw-dev-spoke \
+#     --target-port 8080 --transport auto

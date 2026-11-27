@@ -1,0 +1,186 @@
+# ---------------------------------------------------------------------------
+# Root module inputs — one value file per environment in envs/
+# ---------------------------------------------------------------------------
+
+variable "environment" {
+  description = "dev | uat | prod"
+  type        = string
+  validation {
+    condition     = contains(["dev", "uat", "prod"], var.environment)
+    error_message = "environment must be dev, uat or prod."
+  }
+}
+
+variable "location" {
+  description = "Primary Azure region (primary region for all envs; DR uses paired region)."
+  type        = string
+  default     = "southeastasia"
+}
+
+variable "dr_location" {
+  description = "Azure paired region for DR references."
+  type        = string
+  default     = "eastasia"
+}
+
+variable "org" {
+  description = "Organisation prefix used in resource names (e.g. nw for Northwind Retail)."
+  type        = string
+  default     = "nw"
+}
+
+variable "tags" {
+  description = "Base tags applied to every resource."
+  type        = map(string)
+  default = {
+    workload          = "landing-zone"
+    dataclassification = "internal"
+    managedby         = "terraform"
+  }
+}
+
+# --- Address plan (docs/02 §2) -------------------------------------------
+
+variable "hub_cidr" {
+  description = "Hub VNet CIDR for this environment."
+  type        = string
+}
+
+variable "spoke_cidr" {
+  description = "Application spoke VNet CIDR for this environment."
+  type        = string
+}
+
+variable "pod_overlay_cidr" {
+  description = "AKS pod overlay CIDR (Azure CNI Overlay) for this environment."
+  type        = string
+}
+
+variable "onprem_cidrs" {
+  description = "On-premises address space(s)."
+  type        = list(string)
+  default     = ["10.0.0.0/8", "192.168.0.0/16"]
+}
+
+# --- Subnet CIDRs (docs/02 §2) -------------------------------------------
+
+variable "subnets" {
+  description = "Subnet CIDRs keyed by name (hub_* for hub, spoke_* for spoke)."
+  type = object({
+    hub_firewall      = string # must be delegated name AzureFirewallSubnet
+    hub_gateway       = string # GatewaySubnet
+    hub_bastion       = string # AzureBastionSubnet
+    hub_shared        = string
+    spoke_appgw       = string
+    spoke_aks_nodes   = string
+    spoke_cae         = string
+    spoke_appsvc      = string
+    spoke_data        = string
+    spoke_mgmt        = string
+    spoke_workloads   = string
+  })
+}
+
+# --- Compute options (docs/03 — decision deferred; flags gate modules) ----
+
+variable "compute_options" {
+  description = "Enable/disable compute platforms. All four ship; management decides after pilot."
+  type = object({
+    aks            = bool
+    containerapps = bool
+    appservice    = bool
+    vmss          = bool
+  })
+  default = {
+    aks            = true
+    containerapps = true
+    appservice    = true
+    vmss          = true
+  }
+}
+
+# --- SKU / sizing knobs (budget guardrails) ------------------------------
+
+variable "firewall_sku" {
+  description = "Azure Firewall SKU: Standard | Premium (Premium enables IDPS + TLS inspection)."
+  type        = string
+  default     = "Standard"
+  validation {
+    condition     = contains(["Standard", "Premium"], var.firewall_sku)
+    error_message = "firewall_sku must be Standard or Premium."
+  }
+}
+
+variable "vpn_gw_sku" {
+  type    = string
+  default = "VpnGw1"
+}
+
+variable "vm_sku" {
+  description = "Default VM size for shared servers / rehost VMSS."
+  type        = string
+  default     = "Standard_D4s_v5"
+}
+
+variable "aks_node_count" {
+  type    = number
+  default = 3
+}
+
+variable "aks_vm_size" {
+  type    = string
+  default = "Standard_D4s_v5"
+}
+
+variable "appsvc_plan_sku" {
+  type    = string
+  default = "P1v3"
+}
+
+# --- Connectivity mode ---------------------------------------------------
+
+variable "connectivity_mode" {
+  description = "vpn = S2S VPN now; expressroute = ER gateway coexists (docs/02 §5)."
+  type        = string
+  default     = "vpn"
+  validation {
+    condition     = contains(["vpn", "expressroute"], var.connectivity_mode)
+    error_message = "connectivity_mode must be vpn or expressroute."
+  }
+}
+
+variable "onprem_asn" {
+  description = "On-premises BGP ASN (placeholder — confirm with network team)."
+  type        = number
+  default     = 65001
+}
+
+# --- Security toggles ----------------------------------------------------
+
+variable "defender_plans" {
+  description = "Enable Defender plans per resource type (docs/05 §1)."
+  type = object({
+    virtual_machines   = bool
+    containers         = bool
+    app_services       = bool
+    storage_accounts   = bool
+    key_vaults         = bool
+    sql_servers        = bool
+    kubernetes_service = bool
+    container_registry = bool
+    dns                = bool
+    cloud_posture      = bool
+  })
+  default = {
+    virtual_machines   = true
+    containers         = true
+    app_services       = true
+    storage_accounts   = true
+    key_vaults         = true
+    sql_servers        = true
+    kubernetes_service = true
+    container_registry = true
+    dns                = true
+    cloud_posture      = true
+  }
+}

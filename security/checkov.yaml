@@ -1,0 +1,25 @@
+# checkov.yaml — Checkov config for IaC scans (docs/05 §1)
+# Used by: AzDO P1/P2/P3, GitHub Actions. Gate: any HIGH → block.
+
+framework:
+  - terraform
+  - arm
+  - kubernetes
+
+# Skip only what is explicitly documented in security/waivers.md.
+# Never skip a whole check ID globally without an expiry + owner.
+skip-check:
+  - CKV_AZURE_35   # public network access on ACR — enabled deliberately for
+                   # pipeline pushes; tighten with private endpoint later
+                   # (waiver: WA-001, expires after ER landing)
+
+compact: true
+
+output: cli
+quiet: true
+
+download-external-modules: false
+evaluate-variables: true
+
+# Severity filtering — fail on HIGH/CRITICAL only
+# (Checkov reports FAIL on matched checks regardless; soft-fail is OFF)

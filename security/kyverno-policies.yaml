@@ -1,0 +1,175 @@
+# kyverno-policies.yaml — cluster admission gate (docs/05 §1, deploy stage)
+# Applied to the AKS cluster by the platform team (Flux/GitOps or kubectl).
+# Fail-closed: these policies REJECT pods at admission — a deploy step that
+# passes pipeline gates but violates policy here still fails (by design).
+#
+# Enforced rules:
+#   1. verify cosign signature (images must be signed by our pipeline)
+#   2. deny :latest / mutable tags
+#   3. require resource requests + limits
+#   4. require standard labels (app.kubernetes.io/*)
+#   5. deny privileged containers + running as root
+# ---------------------------------------------------------------------------
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-signed-images
+  annotations:
+    policies.kyverno.io/title: Require cosign-signed images
+    policies.kyverno.io/category: Supply Chain Security
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      Only images signed by our CI (cosign keyless, OIDC-bound to the pipeline
+      identity) may run. Unsigned images are rejected at admission — this is the
+      deploy-stage control in docs/05 §1.
+spec:
+  validationFailureAction: Enforce
+  background: false
+  webhookTimeoutSeconds: 30
+  rules:
+    - name: verify-signature
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      verifyImages:
+        - imageReferences:
+            - "acrnw-*.azurecr.io/*"
+          attestors:
+            - entries:
+                - keyless:
+                    subject: "https://github.com/northwind/*"
+                    issuer: "https://token.actions.githubusercontent.com"
+                    rekor:
+                      url: https://rekor.sigstore.dev
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: deny-latest-tag
+  annotations:
+    policies.kyverno.io/title: Deny mutable image tags
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      Prod-grade rule: no :latest or untagged images — deploys must pin a
+      digest or immutable version tag (docs/04 §1 versioning).
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: deny-latest
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      validate:
+        message: "Image tag ':latest' or no tag is denied — pin a digest or immutable tag."
+        pattern:
+          spec:
+            containers:
+              - image: "*:*"
+                # allow explicit digests and any tag except latest
+                "!image": "acrnw-*:*latest"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-resource-limits
+  annotations:
+    policies.kyverno.io.title: Require resource requests and limits
+    policies.kyverno.io.severity: medium
+    policies.kyverno.io/description: >-
+      Every container must declare requests + limits (cost guardrail and noisy-
+      neighbour protection — docs/05 §1).
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: check-resources
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      validate:
+        message: "Every container must set cpu/memory requests and limits."
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  requests:
+                    memory: "?*"
+                    cpu: "?*"
+                  limits:
+                    memory: "?*"
+                    cpu: "?*"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-standard-labels
+  annotations:
+    policies.kyverno.io.title: Require standard app labels
+    policies.kyverno.io.severity: low
+    policies.kyverno.io/description: >-
+      app.kubernetes.io/* labels are required for cost showback, ownership and
+      runbook routing (docs/05 §1, tagging policy).
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: check-labels
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      validate:
+        message: "Labels app.kubernetes.io/name and app.kubernetes.io/managed-by are required."
+        pattern:
+          metadata:
+            labels:
+              app.kubernetes.io/name: "?*"
+              app.kubernetes.io/managed-by: "?*"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privileged-and-root
+  annotations:
+    policies.kyverno.io.title: Deny privileged containers and root user
+    policies.kyverno.io.severity: high
+    policies.kyverno.io/description: >-
+      Privileged mode and root containers are rejected (STRIDE elevation-of-
+      privilege control — docs/05 §3).
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: privileged-containers
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      validate:
+        message: "Privileged containers are not allowed."
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  privileged: "false"
+    - name: root-containers
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      validate:
+        message: "runAsNonRoot must be true."
+        pattern:
+          spec:
+            securityContext:
+              runAsNonRoot: "true"

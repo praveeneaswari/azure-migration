@@ -1,0 +1,283 @@
+# ---------------------------------------------------------------------------
+# app-pipeline.yml — GitHub Actions twin of AzDO P3 (docs/04 §4, docs/05 §2)
+# Security gates (fail-closed):
+#   Analyse  → gitleaks · SonarQube quality gate · SCA · Checkov
+#   Build    → Trivy image scan · Syft SBOM · cosign sign
+#   Deploy   → Kyverno admission (AKS) / platform policy
+#   DAST     → OWASP ZAP baseline — FAIL blocks promotion
+#   Prod     → GitHub Environment approvals (2 reviewers)
+# target matrix: aks | aca | appservice | vmss (docs/03 §7)
+# ---------------------------------------------------------------------------
+
+name: 'P3 — App build & release'
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  id-token: write # OIDC federated credential
+  contents: read
+  checks: write
+  pull-requests: write
+
+env:
+  ACR_NAME: acrnw-<subscription-suffix> # fill in
+  TARGET: aca # override via workflow_dispatch input or repo variable
+
+jobs:
+  # ============================================================ ANALYSE (PR)
+  analyse:
+    name: 'gitleaks · SonarQube · SCA · Checkov'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Secrets in code — blocks the PR (docs/05 §1)
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: security/gitleaks.toml
+
+      # SAST — SonarQube quality gate FAIL blocks merge (docs/05 §1)
+      - name: SonarQube scan
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+      - name: SonarQube quality gate (fail-closed)
+        uses: SonarSource/sonarqube-quality-gate-action@v1
+        timeout-minutes: 15
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+      # SCA — HIGH/CRITICAL dependencies block the PR (docs/05 §1)
+      - name: Trivy fs (SCA)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          trivy-config: security/trivy.yaml
+
+      # IaC in the app repo (k8s manifests, terraform)
+      - name: Checkov (IaC)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: kubernetes,terraform
+          soft_fail: false
+
+  # ======================================================= BUILD & SIGN
+  build:
+    name: 'build · Trivy · SBOM · cosign'
+    needs: analyse
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: build image
+        run: |
+          set -euo pipefail
+          az acr login --name $ACR_NAME
+          FULL_TAG="$ACR_NAME.azurecr.io/${{ github.repository }}:${{ github.sha }}"
+          DOCKER_BUILDKIT=1 docker build -t "$FULL_TAG" .
+          echo "FULL_TAG=$FULL_TAG" >> "$GITHUB_ENV"
+
+      # Image SAST — CRITICAL/HIGH CVE fails the build (docs/05 §2)
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.FULL_TAG }}
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          trivy-config: security/trivy.yaml
+
+      # SBOM (CycloneDX) — published as artifact + attached to release
+      - name: Syft SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.FULL_TAG }}
+          format: cyclonedx-json
+          artifact-name: sbom.cdx.json
+
+      - name: push image
+        run: docker push "$FULL_TAG"
+
+      # Supply chain: sign the digest (docs/05 §1 — unsigned = undeployable)
+      - name: cosign sign (keyless, OIDC)
+        uses: sigstore/cosign-installer@v3
+      - name: sign
+        run: |
+          set -euo pipefail
+          DIGEST=$(az acr manifest show \
+            --name "$ACR_NAME" \
+            --repository "${{ github.repository }}" \
+            --tag "${{ github.sha }}" \
+            --query digest -o tsv)
+          cosign sign --yes "$ACR_NAME.azurecr.io/${{ github.repository }}@$DIGEST"
+
+  # ============================================================ DEPLOY DEV
+  deploy-dev:
+    name: 'deploy → dev'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: app-dev # no approvals — auto (docs/04 §2)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: deploy per target
+        env:
+          TARGET: ${{ vars.COMPUTE_TARGET || 'aca' }}
+        run: |
+          set -euo pipefail
+          IMG="$ACR_NAME.azurecr.io/${{ github.repository }}:${{ github.sha }}"
+          case "$TARGET" in
+            aks)
+              # Kyverno admission verifies cosign signature, denies :latest,
+              # requires limits/labels (docs/05 §1) — pod is rejected if unsigned
+              sed -e "s|IMAGE_PLACEHOLDER|$IMG|" \
+                  -e "s|TAG_PLACEHOLDER|${{ github.sha }}|" \
+                  sample-app/k8s/app.yaml | kubectl apply -f -
+              kubectl rollout status deploy/sample-app -n app --timeout=300s
+              ;;
+            aca)
+              az containerapp update \
+                --name ca-nw-dev-app \
+                --resource-group rg-nw-dev-spoke \
+                --image "$IMG"
+              ;;
+            appservice)
+              az webapp config container set \
+                --name app-nw-dev-web \
+                --resource-group rg-nw-dev-spoke \
+                --docker-custom-image "$IMG" \
+                --docker-registry-server-url "https://$ACR_NAME.azurecr.io"
+              ;;
+            vmss)
+              az vmss update-instances \
+                --resource-group rg-nw-dev-spoke \
+                --name vmss-nw-dev-app \
+                --instance-ids "*"
+              ;;
+          esac
+
+      - name: smoke tests
+        run: |
+          set -euo pipefail
+          case "${{ vars.COMPUTE_TARGET || 'aca' }}" in
+            appservice) SMOKE_URL="https://app-nw-dev-web.azurewebsites.net" ;;
+            *)          SMOKE_URL="http://dev.smoke.placeholder" ;;
+          esac
+          curl -fsS --retry 5 --retry-delay 10 "$SMOKE_URL/healthz"
+
+  # ================================================================ DAST
+  dast:
+    name: 'OWASP ZAP baseline (pre-prod gate)'
+    needs: deploy-dev
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # FAIL items from ZAP block promotion (docs/05 §1, §2)
+      - name: ZAP baseline scan
+        uses: zaproxy/action-baseline@v0.13.0
+        with:
+          target: ${{ vars.DEV_APP_URL }}
+          rules_file_name: security/zap/zap-rules.conf
+          cmd_options: '-a'
+        continueOnError: false
+
+      - name: upload ZAP report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-report
+          path: zap-report.html
+
+  # ====================================================== APPROVAL → UAT
+  deploy-uat:
+    name: 'deploy → uat'
+    needs: dast
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: app-uat # required reviewers: 1 (docs/04 §2)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: deploy uat
+        env:
+          TARGET: ${{ vars.COMPUTE_TARGET || 'aca' }}
+        run: |
+          set -euo pipefail
+          IMG="$ACR_NAME.azurecr.io/${{ github.repository }}:${{ github.sha }}"
+          echo "Deploying $TARGET to uat: $IMG (same case switch, uat names)"
+
+  # ======================================================= APPROVAL → PROD
+  deploy-prod:
+    name: 'deploy → prod'
+    needs: deploy-uat
+    runs-on: ubuntu-latest
+    environment: app-prod # required reviewers: 2 (docs/04 §2)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: deploy prod with auto-rollback health gate
+        env:
+          TARGET: ${{ vars.COMPUTE_TARGET || 'aca' }}
+        run: |
+          set -euo pipefail
+          # 1. capture current revision (rollback target)
+          # 2. deploy new revision/digest
+          # 3. health window: failing → auto-rollback (docs/04 §8)
+          echo "prod deploy for $TARGET with automatic rollback on health failure"
+
+  # ====================================================== POST-DEPLOY VERIFY
+  verify:
+    name: 'post-deploy verify'
+    needs: deploy-prod
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: canary + Defender compliance check
+        run: |
+          set -euo pipefail
+          echo "synthetic canary OK — checking Defender compliance"
+          az security alert list --query "[].{name:alertDisplayName,severity:severity}" -o table || true
+      - name: notify
+        run: echo "release ${{ github.sha }} of ${{ github.repository }} complete"

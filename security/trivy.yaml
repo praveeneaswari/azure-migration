@@ -1,0 +1,35 @@
+# trivy.yaml — Trivy config for filesystem + image scans (docs/05 §1)
+# Used by: AzDO P1 (config scan), P3 (fs SCA + image scan), GitHub Actions.
+# Gate: HIGH/CRITICAL → exit 1 (blocks PR / build).
+
+severity:
+  - HIGH
+  - CRITICAL
+
+exit-code: 1
+ignore-unfixed: false
+
+scan:
+  scanners:
+    - vuln
+    - secret
+    - misconfig
+
+vulnerability:
+  # Vuln SLAs (docs/05 §5): tracked in Sentinel; .trivyignore is ONLY for
+  # documented waivers (security/waivers.md) with an expiry date.
+  ignorefile: .trivyignore
+
+misconfig:
+  scanners:
+    - dockerfile
+    - helm
+    - kubernetes
+    - terraform
+
+output:
+  format: table
+  quiet: false
+
+db:
+  quiet: true

@@ -1,0 +1,52 @@
+output "resource_group_names" {
+  value = {
+    hub        = azurerm_resource_group.hub.name
+    spoke      = azurerm_resource_group.spoke.name
+    security   = azurerm_resource_group.security.name
+    monitoring = azurerm_resource_group.monitoring.name
+  }
+}
+
+output "hub_vnet_id" {
+  value = module.network.hub_vnet_id
+}
+
+output "spoke_vnet_id" {
+  value = module.network.spoke_vnet_id
+}
+
+output "firewall_private_ip" {
+  value = module.firewall.private_ip
+}
+
+output "key_vault_uri" {
+  value = module.security.key_vault_uri
+}
+
+output "acr_login_server" {
+  value = module.security.acr_login_server
+}
+
+output "log_analytics_workspace_id" {
+  value = module.monitoring.log_analytics_workspace_id
+}
+
+output "enabled_compute_options" {
+  value = var.compute_options
+}
+
+output "aks_cluster_name" {
+  value = try(module.aks[0].cluster_name, null)
+}
+
+output "aca_environment_id" {
+  value = try(module.containerapps[0].environment_id, null)
+}
+
+output "appsvc_default_hostname" {
+  value = try(module.appservice[0].default_hostname, null)
+}
+
+output "vmss_name" {
+  value = try(module.vmss[0].vmss_name, null)
+}

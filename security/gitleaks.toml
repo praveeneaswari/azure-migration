@@ -1,0 +1,42 @@
+# gitleaks.toml — secret detection config (docs/05 §1, commit gate)
+# Used by: pre-commit hook, AzDO P1/P3, GitHub Actions analyse job.
+# Rule of thumb: extend, don't weaken — any new rule must be justified in
+# security/waivers.md if it excludes a path.
+
+title = "gitleaks config — Northwind Retail landing zone"
+
+[extend]
+# Use upstream default ruleset (AWS keys, GitHub PATs, private keys, etc.)
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+description = "Generic API key assignment"
+regex = '''(?i)(api[_-]?key|apikey|secret|token|password|passwd)["']?\s*[:=]\s*["']?[a-z0-9_\-]{16,}["']?'''
+tags = ["key", "generic"]
+
+[[rules]]
+id = "azure-connection-string"
+description = "Azure storage / servicebus / eventhub connection strings"
+regex = '''DefaultEndpointsProtocol=https;AccountKey=[a-z0-9+/=]{40,}'''
+tags = ["azure", "key"]
+
+[[rules]]
+id = "azure-service-principal-secret"
+description = "Azure AD service principal client secret"
+regex = '''(?i)clientsecret["']?\s*[:=]\s*["']?[a-z0-9_\-~.]{20,}["']?'''
+tags = ["azure", "key"]
+
+[allowlist]
+description = "Global allowlist — false positives only, keep tiny"
+paths = [
+  '''(\.git/|node_modules/|vendor/)''',
+  '''go\.sum$''',
+  '''package-lock\.json$''',
+  '''\.tfstate''',
+]
+regexes = [
+  '''00000000-0000-0000-0000-000000000000''', # placeholder subscription ID
+  '''example\.com''',
+  '''203\.0\.113\.\d+''',                    # TEST-NET-3 documentation IPs
+]

@@ -1,0 +1,220 @@
+# ---------------------------------------------------------------------------
+# P1 — Terraform platform pipeline (docs/04 §3/§5)
+# PR: fmt → validate → tflint → Checkov → Trivy config → secrets scan →
+#     plan + OPA policy gate (fail-closed)
+# Merge: gated apply per environment (dev auto, uat/prod approvals)
+# ---------------------------------------------------------------------------
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - infra/terraform/*
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - infra/terraform/*
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: azdo-platform # AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID (OIDC)
+  - name: tfDir
+    value: $(Build.SourcesDirectory)/infra/terraform/root
+  - name: TF_IN_AUTOMATION
+    value: 'true'
+
+stages:
+  # ---------------------------------------------------------------- PR gate
+  - stage: Validate
+    displayName: 'Validate & security scan'
+    jobs:
+      - job: lint_and_scan
+        displayName: 'fmt / validate / tflint / Checkov / Trivy / gitleaks'
+        steps:
+          - script: |
+              curl -sL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip
+              sudo unzip -o /tmp/tf.zip -d /usr/local/bin
+              terraform version
+            displayName: 'install terraform 1.9'
+
+          - script: |
+              cd $(tfDir)
+              terraform fmt -check -recursive -diff
+            displayName: 'terraform fmt -check'
+
+          - script: |
+              cd $(tfDir)
+              terraform init -backend=false -input=false
+              terraform validate
+            displayName: 'terraform validate'
+
+          - script: |
+              curl -sL https://raw.githubusercontent.com/terraform-linters/tflint/master/install_linux.sh | bash
+              cd $(tfDir)
+              tflint --init
+              tflint --recursive
+            displayName: 'tflint'
+
+          # SAST-style IaC scan (docs/05 §1 — PR gate: any HIGH blocks)
+          - script: |
+              pip install checkov
+              checkov -d $(Build.SourcesDirectory)/infra/terraform --framework terraform --checkov-config $(Build.SourcesDirectory)/security/checkov.yaml --output cli --soft-fail-on SKIP --quiet
+            displayName: 'Checkov (IaC misconfiguration)'
+
+          - script: |
+              trivy config --config $(Build.SourcesDirectory)/security/trivy.yaml $(Build.SourcesDirectory)/infra/terraform
+            displayName: 'Trivy config scan'
+
+          # Secrets in code (docs/05 §1 — commit gate)
+          - script: |
+              curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_amd64.tar.gz -o /tmp/gitleaks.tgz
+              tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+              /tmp/gitleaks detect --source $(Build.SourcesDirectory) --config $(Build.SourcesDirectory)/security/gitleaks.toml --redact --no-banner --exit-code 1
+            displayName: 'gitleaks (secrets)'
+
+  # ------------------------------------------------------------- PR plan
+  - stage: Plan
+    displayName: 'terraform plan + OPA policy'
+    dependsOn: Validate
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'IndividualCI'))
+    jobs:
+      - job: plan
+        displayName: 'plan for changed environment'
+        steps:
+          - script: |
+              curl -sL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip
+              sudo unzip -o /tmp/tf.zip -d /usr/local/bin
+              terraform version
+            displayName: 'install terraform 1.9'
+
+          - script: |
+              set -euo pipefail
+              CHANGED=$(git diff --name-only origin/$(System.PullRequest.TargetBranchName) HEAD -- 'infra/terraform/root/envs/' || true)
+              ENV=$(echo "$CHANGED" | grep -oE '(dev|uat|prod)\.tfvars' | head -1 | sed 's/.tfvars//')
+              ENV=${ENV:-dev}
+              echo "##vso[task.setvariable variable=targetEnv;isOutput=true]$ENV"
+              echo "Target environment: $ENV"
+            name: detectEnv
+            displayName: 'Detect target environment'
+
+          - task: AzureCLI@2
+            displayName: 'terraform plan (OIDC login, no stored secrets)'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                set -euo pipefail
+                cd $(tfDir)
+                terraform init -input=false
+                terraform plan \
+                  -var-file=envs/$(detectEnv.targetEnv).tfvars \
+                  -out=$(Pipeline.Workspace)/tfplan-$(detectEnv.targetEnv) \
+                  -input=false
+                terraform show -json $(Pipeline.Workspace)/tfplan-$(detectEnv.targetEnv) > $(Pipeline.Workspace)/plan.json
+
+          # OPA/Conftest policy gate (docs/05 §1 — plan policy: deny public
+          # NICs, blob public access, missing tags, disabled logging)
+          - script: |
+              curl -sL -o /tmp/conftest https://github.com/open-policy-agent/conftest/releases/download/v0.56.0/conftest_0.56.0_Linux_x86_64.tar.gz
+              tar -xzf /tmp/conftest -C /tmp conftest
+              /tmp/conftest test $(Pipeline.Workspace)/plan.json --policy $(Build.SourcesDirectory)/security/conftest/policy.rego --all-namespaces
+            displayName: 'OPA/Conftest plan policy (fail-closed)'
+
+          - publish: $(Pipeline.Workspace)/plan.json
+            artifact: tfplan-$(detectEnv.targetEnv)
+
+  # --------------------------------------------------------------- apply
+  - stage: Apply_Dev
+    displayName: 'apply → dev'
+    dependsOn: Plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: apply_dev
+        displayName: 'terraform apply (dev)'
+        environment: 'lz-dev' # no approvals — dev auto
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - script: |
+                    curl -sL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip
+                    sudo unzip -o /tmp/tf.zip -d /usr/local/bin
+                  displayName: 'install terraform'
+                - task: AzureCLI@2
+                  displayName: 'download reviewed plan + apply'
+                  inputs:
+                    azureSubscription: '$(azureServiceConnection)'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      set -euo pipefail
+                      cd $(tfDir)
+                      terraform init -input=false
+                      terraform apply -input=false -auto-approve \
+                        -var-file=envs/dev.tfvars
+
+  - stage: Apply_Uat
+    displayName: 'apply → uat'
+    dependsOn: Apply_Dev
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: apply_uat
+        displayName: 'terraform apply (uat)'
+        environment: 'lz-uat' # 1 approval — app owner (docs/04 §2)
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - script: |
+                    curl -sL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip
+                    sudo unzip -o /tmp/tf.zip -d /usr/local/bin
+                  displayName: 'install terraform'
+                - task: AzureCLI@2
+                  inputs:
+                    azureSubscription: '$(azureServiceConnection)'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      set -euo pipefail
+                      cd $(tfDir)
+                      terraform init -input=false
+                      terraform apply -input=false -auto-approve -var-file=envs/uat.tfvars
+
+  - stage: Apply_Prod
+    displayName: 'apply → prod'
+    dependsOn: Apply_Uat
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: apply_prod
+        displayName: 'terraform apply (prod)'
+        environment: 'lz-prod' # 2 approvals — app owner + platform (docs/04 §2)
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - script: |
+                    curl -sL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip
+                    sudo unzip -o /tmp/tf.zip -d /usr/local/bin
+                  displayName: 'install terraform'
+                - task: AzureCLI@2
+                  inputs:
+                    azureSubscription: '$(azureServiceConnection)'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      set -euo pipefail
+                      cd $(tfDir)
+                      terraform init -input=false
+                      terraform apply -input=false -auto-approve -var-file=envs/prod.tfvars
