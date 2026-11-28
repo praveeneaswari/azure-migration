@@ -50,10 +50,10 @@ resource "azurerm_kubernetes_cluster" "main" {
   oidc_issuer_enabled               = true
   workload_identity_enabled         = true
   image_cleaner_enabled             = true
-  image_cleaner_interval_hours      = 168 # weekly stale-image sweep
-  automatic_upgrade_channel         = "patch"      # node OS + control plane patches
-  node_os_upgrade_channel           = "NodeImage"  # AKS-managed node image refresh
-  local_account_disabled            = true # Entra-only auth (az aks get-credentials)
+  image_cleaner_interval_hours      = 168         # weekly stale-image sweep
+  automatic_upgrade_channel         = "patch"     # node OS + control plane patches
+  node_os_upgrade_channel           = "NodeImage" # AKS-managed node image refresh
+  local_account_disabled            = true        # Entra-only auth (az aks get-credentials)
 
   network_profile {
     network_plugin      = "azure"
@@ -68,9 +68,28 @@ resource "azurerm_kubernetes_cluster" "main" {
   dynamic "azure_active_directory_role_based_access_control" {
     for_each = length(var.admin_group_object_ids) > 0 ? [1] : []
     content {
-      tenant_id         = var.aad_tenant_id
+      tenant_id              = var.aad_tenant_id
       admin_group_object_ids = var.admin_group_object_ids
-      azure_rbac_enabled = true
+      azure_rbac_enabled     = true
+    }
+  }
+
+  # azurerm 4.x: the system pool MUST live in default_node_pool (min 1 block)
+  default_node_pool {
+    name                 = "system"
+    vm_size              = var.vm_size
+    vnet_subnet_id       = var.node_subnet_id
+    zones                = ["1", "2", "3"]
+    node_count           = var.node_count
+    auto_scaling_enabled = true # azurerm 4.x rename (was enable_auto_scaling)
+    min_count            = 2
+    max_count            = 5
+    os_disk_size_gb      = 128
+    os_disk_type         = "Ephemeral"
+    tags                 = var.tags
+
+    node_labels = {
+      "node-type" = "system"
     }
   }
 
@@ -87,7 +106,8 @@ resource "azurerm_kubernetes_cluster" "main" {
   }
 
   monitor_metrics {
-    annotations_enabled = true
+    annotations_allowed = true # azurerm 4.x names
+    labels_allowed      = true
   }
 
   lifecycle {
@@ -95,28 +115,7 @@ resource "azurerm_kubernetes_cluster" "main" {
   }
 }
 
-# --- System node pool ------------------------------------------------------
-
-resource "azurerm_kubernetes_cluster_node_pool" "system" {
-  name                  = "system"
-  kubernetes_cluster_id = azurerm_kubernetes_cluster.main.id
-  vm_size               = var.vm_size
-  node_count            = var.node_count
-  vnet_subnet_id        = var.node_subnet_id
-  mode                  = "System"
-  zones                 = ["1", "2", "3"]
-  enable_auto_scaling   = true  # azurerm 4.x rename (was enable_auto_scaling)
-  min_count             = 2
-  max_count             = 5
-  os_disk_size_gb       = 128
-  os_disk_type          = "Ephemeral"
-  priority              = "Regular"
-  tags                  = var.tags
-
-  node_labels = {
-    "node-type" = "system"
-  }
-}
+# --- System node pool lives in default_node_pool (azurerm 4.x, see above) ---
 
 # --- User pool (template — clone per workload team) ------------------------
 
@@ -128,7 +127,7 @@ resource "azurerm_kubernetes_cluster_node_pool" "user" {
   vnet_subnet_id        = var.node_subnet_id
   mode                  = "User"
   zones                 = ["1", "2", "3"]
-  enable_auto_scaling   = true
+  auto_scaling_enabled  = true # azurerm 4.x rename (was enable_auto_scaling)
   min_count             = 1
   max_count             = 10
   os_disk_size_gb       = 128
@@ -195,7 +194,7 @@ resource "azurerm_monitor_diagnostic_setting" "aks" {
   enabled_log {
     category = "cluster-autoscaler"
   }
-  metric {
+  enabled_metric {
     category = "AllMetrics"
   }
 }
@@ -213,7 +212,7 @@ output "oidc_issuer_url" {
 }
 
 output "kubelet_identity_principal_id" {
-  value = azurerm_kubernetes_cluster.main.kubelet_identity[0].principal_id
+  value = azurerm_kubernetes_cluster.main.kubelet_identity[0].object_id
 }
 
 output "user_assigned_identity_id" {

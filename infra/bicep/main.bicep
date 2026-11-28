@@ -10,8 +10,8 @@ targetScope = 'subscription'
 
 // --- Parameters (env files supply values) ----------------------------------
 
-@description('dev | uat | prod')
-@allowed(['dev', 'uat', 'prod'])
+@description('dev | uat | prod | sandbox (sandbox = free-tier trial, see SANDBOX.md)')
+@allowed(['dev', 'uat', 'prod', 'sandbox'])
 param environment string
 
 @description('Primary region')
@@ -41,6 +41,11 @@ param deployAks bool = true
 param deployContainerApps bool = true
 param deployAppService bool = true
 param deployVmss bool = true
+
+// Expensive platform pieces — OFF in sandbox (SANDBOX.md cost table):
+// firewall ~$840/mo, VPN gateway ~$137/mo. Enable briefly for demos, then off.
+param deployFirewall bool = true
+param deployConnectivity bool = true
 
 // SKUs / sizing
 @allowed(['Standard', 'Premium'])
@@ -73,8 +78,9 @@ param defenderPlans object = {
 var namePrefix = '${org}-${environment}'
 var envTags = union(tags, { environment: environment, region: location })
 
-// Azure Firewall always occupies the 4th address of its /26
-var firewallPrivateIp = cidrhost(subnets.hubFirewall, 4)
+// Azure Firewall always occupies the 4th address of its /26; '' when
+// deployFirewall=false (sandbox) so the UDR default route is omitted
+var firewallPrivateIp = deployFirewall ? cidrHost(subnets.hubFirewall, 4) : ''
 
 // --- Resource groups -------------------------------------------------------
 
@@ -102,6 +108,95 @@ resource monitoringRg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
   tags: envTags
 }
 
+// --- Azure Policy baseline (mirrors infra/terraform/modules/security) -------
+// Definitions are subscription-scoped: policyDefinitions cannot be declared
+// from an RG-scoped file (BCP135). Assignments target the spoke RG, matching
+// the Terraform azurerm_resource_group_policy_assignment wiring.
+
+resource denyPublicNic 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {
+  name: 'deny-public-nic-ip'
+  properties: {
+    policyType: 'Custom'
+    mode: 'All'
+    displayName: 'Deny public IP on NICs'
+    description: 'Workload NICs must not carry public IPs (egress via firewall only).'
+    policyRule: {
+      if: {
+        allOf: [
+          { field: 'type', equals: 'Microsoft.Network/networkInterfaces' }
+          { field: 'Microsoft.Network/networkInterfaces/ipconfigurations[*].publicIpAddress.id', notEquals: '' }
+        ]
+      }
+      then: { effect: 'deny' }
+    }
+  }
+}
+
+resource denyPublicBlob 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {
+  name: 'deny-blob-public-access'
+  properties: {
+    policyType: 'Custom'
+    mode: 'Indexed'
+    displayName: 'Deny public blob access'
+    description: 'Storage accounts must not allow blob public access.'
+    policyRule: {
+      if: {
+        allOf: [
+          { field: 'type', equals: 'Microsoft.Storage/storageAccounts' }
+          { field: 'Microsoft.Storage/storageAccounts/allowBlobPublicAccess', notEquals: 'false' }
+        ]
+      }
+      then: { effect: 'deny' }
+    }
+  }
+}
+
+resource requireTags 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {
+  name: 'require-standard-tags'
+  properties: {
+    policyType: 'Custom'
+    mode: 'Indexed'
+    displayName: 'Require environment tag'
+    policyRule: {
+      if: { field: 'tags[\'environment\']', exists: 'false' }
+      then: { effect: 'audit' }
+    }
+  }
+}
+
+resource denyDisabledDiagnostics 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {
+  name: 'deny-disabled-diagnostics'
+  properties: {
+    policyType: 'Custom'
+    mode: 'Indexed'
+    displayName: 'Deny disabled diagnostic settings'
+    description: 'Key diagnostic-capable resources must ship logs to Log Analytics.'
+    policyRule: {
+      if: {
+        allOf: [
+          { field: 'type', equals: 'Microsoft.KeyVault/vaults' }
+          { field: 'Microsoft.Insights/diagnosticSettings/logs[*].enabled', equals: 'false' }
+        ]
+      }
+      then: { effect: 'audit' }
+    }
+  }
+}
+
+// Assignments run in an RG-scoped module: Bicep requires a resource's scope
+// to match its file's scope (BCP139), so this subscription-scope file cannot
+// declare them with scope: spokeRg directly.
+module policyBaseline 'modules/policy-baseline.bicep' = {
+  name: 'policy-${namePrefix}'
+  scope: spokeRg
+  params: {
+    namePrefix: namePrefix
+    denyPublicNicPolicyDefinitionId: denyPublicNic.id
+    denyPublicBlobPolicyDefinitionId: denyPublicBlob.id
+    requireTagsPolicyDefinitionId: requireTags.id
+  }
+}
+
 // --- Module wiring ---------------------------------------------------------
 
 module monitoring 'modules/monitoring.bicep' = {
@@ -122,7 +217,6 @@ module security 'modules/security.bicep' = {
     location: location
     tags: envTags
     logAnalyticsId: monitoring.outputs.logAnalyticsId
-    spokeRgId: spokeRg.id
     defenderPlans: defenderPlans
   }
 }
@@ -134,8 +228,6 @@ module network 'modules/network.bicep' = {
     namePrefix: namePrefix
     location: location
     tags: envTags
-    hubRgName: hubRg.name
-    spokeRgName: spokeRg.name
     hubCidr: hubCidr
     spokeCidr: spokeCidr
     subnets: subnets
@@ -143,7 +235,7 @@ module network 'modules/network.bicep' = {
   }
 }
 
-module firewall 'modules/firewall.bicep' = {
+module firewall 'modules/firewall.bicep' = if (deployFirewall) {
   name: 'firewall-${namePrefix}'
   scope: hubRg
   params: {
@@ -159,7 +251,11 @@ module firewall 'modules/firewall.bicep' = {
   }
 }
 
-module connectivity 'modules/connectivity.bicep' = {
+// connectivityMode == 'vpn' gates the module: it implements the S2S VPN
+// gateway today, while the ExpressRoute block is future work
+// (connectivity.bicep), so 'expressroute' deploys no gateway until that
+// block is filled in.
+module connectivity 'modules/connectivity.bicep' = if (deployConnectivity && connectivityMode == 'vpn') {
   name: 'connectivity-${namePrefix}'
   scope: hubRg
   params: {
@@ -167,7 +263,6 @@ module connectivity 'modules/connectivity.bicep' = {
     location: location
     tags: envTags
     gatewaySubnetId: network.outputs.gatewaySubnetId
-    mode: connectivityMode
     vpnGwSku: vpnGwSku
     onpremCidrs: onpremCidrs
   }
@@ -186,8 +281,6 @@ module aks 'modules/aks.bicep' = if (deployAks) {
     podCidr: podOverlayCidr
     nodeCount: aksNodeCount
     vmSize: aksVmSize
-    acrId: security.outputs.acrId
-    keyVaultId: security.outputs.keyVaultId
     logAnalyticsId: monitoring.outputs.logAnalyticsId
   }
 }
@@ -201,8 +294,6 @@ module containerApps 'modules/containerapps.bicep' = if (deployContainerApps) {
     tags: envTags
     environment: environment
     caeSubnetId: network.outputs.spokeSubnetIds.cae
-    acrId: security.outputs.acrId
-    keyVaultId: security.outputs.keyVaultId
     logAnalyticsId: monitoring.outputs.logAnalyticsId
   }
 }
@@ -218,7 +309,6 @@ module appService 'modules/appservice.bicep' = if (deployAppService) {
     allowedAccessSubnetId: network.outputs.spokeSubnetIds.appgw
     planSku: appsvcPlanSku
     acrId: security.outputs.acrId
-    keyVaultId: security.outputs.keyVaultId
     logAnalyticsId: monitoring.outputs.logAnalyticsId
   }
 }
@@ -232,8 +322,29 @@ module vmss 'modules/vmss.bicep' = if (deployVmss) {
     tags: envTags
     workloadSubnetId: network.outputs.spokeSubnetIds.workloads
     vmSku: vmSku
+  }
+}
+
+// --- Compute identity RBAC (security RG: ACR + Key Vault live here) ---------
+// Bicep forbids cross-resource-group role assignments (BCP139), so the
+// AcrPull / Key Vault Secrets User grants move out of the compute modules
+// into this RG-scoped module. Principal IDs flow one way (compute -> rbac),
+// which keeps the dependency graph acyclic:
+// monitoring -> security -> compute -> rbac.
+
+module rbac 'modules/rbac.bicep' = {
+  name: 'rbac-${namePrefix}'
+  scope: securityRg
+  params: {
+    acrId: security.outputs.acrId
     keyVaultId: security.outputs.keyVaultId
-    logAnalyticsId: monitoring.outputs.logAnalyticsId
+    // .? + ?? keep conditional-module access null-safe (no BCP318): a
+    // disabled module yields '' and its role assignments are skipped.
+    aksKubeletPrincipalId: aks.?outputs.kubeletPrincipalId ?? ''
+    aksAppIdentityPrincipalId: aks.?outputs.appIdentityPrincipalId ?? ''
+    appServicePrincipalId: appService.?outputs.principalId ?? ''
+    containerAppsPrincipalId: containerApps.?outputs.principalId ?? ''
+    vmssPrincipalId: vmss.?outputs.identityPrincipalId ?? ''
   }
 }
 
@@ -241,7 +352,7 @@ module vmss 'modules/vmss.bicep' = if (deployVmss) {
 
 output hubVnetId string = network.outputs.hubVnetId
 output spokeVnetId string = network.outputs.spokeVnetId
-output firewallPrivateIp string = firewall.outputs.privateIp
+output firewallPrivateIp string = firewall.?outputs.privateIp ?? ''
 output keyVaultUri string = security.outputs.keyVaultUri
 output acrLoginServer string = security.outputs.acrLoginServer
 output logAnalyticsId string = monitoring.outputs.logAnalyticsId

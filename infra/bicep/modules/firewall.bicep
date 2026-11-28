@@ -57,9 +57,11 @@ resource policy 'Microsoft.Network/firewallPolicies@2024-05-01' = {
   tags: tags
   properties: {
     sku: { tier: sku }
+    // IDPS in alert mode (Premium only). Signature tuning is available
+    // under configuration.signatureOverrides ({ id: '<sig-id>', mode: 'Off' });
+    // fill in real signature IDs with the security team before use.
     intrusionDetection: sku == 'Premium' ? {
       mode: 'Alert'
-      signatureOverrides: [{ id: 0, state: 'OFF' }]
     } : null
   }
 }

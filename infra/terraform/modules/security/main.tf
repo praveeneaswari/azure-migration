@@ -52,6 +52,9 @@ resource "azurerm_role_assignment" "kv_secrets_officer" {
 }
 
 # --- Azure Container Registry (admin disabled, quarantine) ----------------
+# Note: quarantine/export/trust/retention policies are Premium-only in Azure,
+# so they are gated on the Premium SKU (prod) — Standard (sandbox/dev/uat)
+# omits them rather than failing at apply time.
 
 resource "azurerm_container_registry" "main" {
   name                          = "acr${var.name_prefix}${substr(data.azurerm_client_config.current.subscription_id, 0, 6)}"
@@ -60,23 +63,12 @@ resource "azurerm_container_registry" "main" {
   sku                           = var.name_prefix == "nw-prod" ? "Premium" : "Standard"
   admin_enabled                 = false # no admin creds — managed identity / OIDC pull only
   public_network_access_enabled = true  # pipeline pushes via OIDC; tighten with private endpoint later
-  quarantine_policy_enabled     = true
-  export_policy_enabled         = true
+  quarantine_policy_enabled     = var.name_prefix == "nw-prod"
+  export_policy_enabled         = var.name_prefix == "nw-prod"
+  trust_policy_enabled          = var.name_prefix == "nw-prod" # image signing (cosign flow)
+  retention_policy_in_days      = var.name_prefix == "nw-prod" ? 30 : null
   zone_redundancy_enabled       = var.name_prefix == "nw-prod" ? true : false
   tags                          = var.tags
-
-  policy {
-    trust_policy {
-      type = "Notary" # image signing verification (cosign-compatible flow)
-    }
-    retention_policy {
-      days   = 30
-      enabled = true
-    }
-    import_policy {
-      allow_cross_tenant_access = false
-    }
-  }
 }
 
 # --- Azure Policy baseline (docs/05 §1, deploy gate) ----------------------
@@ -87,7 +79,7 @@ resource "azurerm_policy_definition" "deny_public_nic_ip" {
   mode         = "All"
   display_name = "Deny public IP on NICs"
   description  = "Workload NICs must not carry public IPs (egress via firewall only)."
-  policy_rule = <<RULE
+  policy_rule  = <<RULE
     {
       "if": {
         "allOf": [
@@ -106,7 +98,7 @@ resource "azurerm_policy_definition" "deny_blob_public_access" {
   mode         = "Indexed"
   display_name = "Deny public blob access"
   description  = "Storage accounts must not allow blob public access."
-  policy_rule = <<RULE
+  policy_rule  = <<RULE
     {
       "if": {
         "allOf": [
@@ -125,7 +117,7 @@ resource "azurerm_policy_definition" "require_tags" {
   mode         = "Indexed"
   display_name = "Require environment + owner tags"
   description  = "Every resource must carry environment and owner tags."
-  policy_rule = <<RULE
+  policy_rule  = <<RULE
     {
       "if": { "field": "tags['environment']", "exists": "false" },
       "then": {
@@ -142,7 +134,7 @@ resource "azurerm_policy_definition" "deny_disabled_diagnostics" {
   mode         = "Indexed"
   display_name = "Deny disabled diagnostic settings"
   description  = "Key diagnostic-capable resources must ship logs to Log Analytics."
-  policy_rule = <<RULE
+  policy_rule  = <<RULE
     {
       "if": {
         "allOf": [

@@ -34,11 +34,12 @@ resource "azurerm_log_analytics_workspace" "aca" {
 # --- Container Apps environment (VNet-injected) ---------------------------
 
 resource "azurerm_container_app_environment" "main" {
-  name                           = "cae-${var.name_prefix}"
-  location                       = var.location
-  resource_group_name            = var.rg_name
-  log_analytics_workspace_id     = azurerm_log_analytics_workspace.aca.id
-  workload_profile_name          = null # consumption-only by default
+  name                       = "cae-${var.name_prefix}"
+  location                   = var.location
+  resource_group_name        = var.rg_name
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.aca.id
+  # azurerm 4.x: workload_profile_name removed — consumption-only by default
+  # (add workload_profile blocks explicitly for dedicated profiles)
   infrastructure_subnet_id       = var.cae_subnet
   internal_load_balancer_enabled = true # private env; ingress via App Gateway
   tags                           = var.tags
@@ -71,7 +72,7 @@ resource "azurerm_container_app" "app" {
   name                         = "ca-${var.name_prefix}-app"
   container_app_environment_id = azurerm_container_app_environment.main.id
   resource_group_name          = var.rg_name
-  revision_mode                = "Multi" # blue/green revisions, instant rollback
+  revision_mode                = "Multiple" # blue/green revisions, instant rollback
   tags                         = var.tags
 
   identity {
@@ -107,33 +108,26 @@ resource "azurerm_container_app" "app" {
       }
 
       readiness_probe {
-        http_get {
-          path = "/healthz"
-          port = 8080
-        }
-        initial_delay_seconds = 5
-        period_seconds        = 10
+        transport        = "http" # azurerm 4.x: flat attrs, no http_get block
+        port             = 8080
+        path             = "/healthz"
+        initial_delay    = 5
+        interval_seconds = 10
       }
 
       liveness_probe {
-        http_get {
-          path = "/healthz"
-          port = 8080
-        }
-        initial_delay_seconds = 15
-        period_seconds        = 30
+        transport        = "http"
+        port             = 8080
+        path             = "/healthz"
+        initial_delay    = 15
+        interval_seconds = 30
       }
     }
 
-    scale {
-      min_replicas = var.environment == "dev" ? 0 : 1
-      max_replicas = 10
-
-      rule {
-        name     = "http"
-        type     = "http"
-        metadata = jsonencode({ concurrentRequests = "50" })
-      }
+    # azurerm 4.x: scale rules are typed blocks in template (no scale/rule nest)
+    http_scale_rule {
+      name                = "http"
+      concurrent_requests = 50
     }
   }
 }
@@ -151,7 +145,7 @@ resource "azurerm_monitor_diagnostic_setting" "cae" {
   enabled_log {
     category = "ContainerAppSystemLogs"
   }
-  metric {
+  enabled_metric {
     category = "AllMetrics"
   }
 }

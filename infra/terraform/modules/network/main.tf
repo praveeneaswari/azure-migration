@@ -30,6 +30,13 @@ variable "subnets" {
   })
 }
 
+variable "firewall_private_ip" {
+  description = "Firewall private IP for the default egress UDR; null omits the route (sandbox, no firewall)."
+  type        = string
+  nullable    = true
+  default     = null
+}
+
 # --- VNets ----------------------------------------------------------------
 
 resource "azurerm_virtual_network" "hub" {
@@ -481,6 +488,8 @@ resource "azurerm_subnet_network_security_group_association" "shared" {
 }
 
 # --- Route table: default egress -> firewall (docs/02 §7) -----------------
+# When firewall_private_ip is null (sandbox, deploy_firewall=false) no default
+# route is created — egress goes direct, NSGs still enforce (SANDBOX.md).
 
 resource "azurerm_route_table" "spoke_egress" {
   name                = "rt-${var.name_prefix}-spoke-egress"
@@ -488,22 +497,18 @@ resource "azurerm_route_table" "spoke_egress" {
   resource_group_name = var.rg_spoke_name
   tags                = var.tags
 
-  disable_bgp_route_propagation = true
+  # azurerm 4.x: renamed — false = do NOT propagate on-prem BGP routes here
+  bgp_route_propagation_enabled = false
 
-  route {
-    name           = "default-to-firewall"
-    address_prefix = "0.0.0.0/0"
-    next_hop_type  = "VirtualAppliance"
-    # firewall private IP is injected by root via extra_route — see below
-    next_hop_in_ip_address = var.firewall_private_ip
+  dynamic "route" {
+    for_each = var.firewall_private_ip != null ? [1] : []
+    content {
+      name                   = "default-to-firewall"
+      address_prefix         = "0.0.0.0/0"
+      next_hop_type          = "VirtualAppliance"
+      next_hop_in_ip_address = var.firewall_private_ip
+    }
   }
-}
-
-# NOTE: the firewall IP is passed in (set by root after firewall module).
-variable "firewall_private_ip" {
-  type     = string
-  nullable = true
-  default  = null
 }
 
 # On-prem prefixes go to the gateway (BGP overrides via disable=false route

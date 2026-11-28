@@ -38,9 +38,6 @@ provider "azurerm" {
     resource_group {
       prevent_deletion_if_contains_resources = true
     }
-    subscription {
-      disable_correlation_id = false
-    }
   }
 
   # subscription_id = var.subscription_id # set via ARM_SUBSCRIPTION_ID env var in pipelines

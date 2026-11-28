@@ -45,12 +45,12 @@ resource "azurerm_resource_group" "monitoring" {
 module "monitoring" {
   source = "../modules/monitoring"
 
-  name_prefix    = local.name_prefix
-  location       = var.location
-  rg_name        = azurerm_resource_group.monitoring.name
-  tags           = local.base_tags
+  name_prefix     = local.name_prefix
+  location        = var.location
+  rg_name         = azurerm_resource_group.monitoring.name
+  tags            = local.base_tags
   subscription_id = data.azurerm_client_config.current.subscription_id
-  alert_scopes   = ["/subscriptions/${data.azurerm_client_config.current.subscription_id}"]
+  alert_scopes    = ["/subscriptions/${data.azurerm_client_config.current.subscription_id}"]
 }
 
 # --- 3. Security baseline (Key Vault, policies, Defender plans) -----------
@@ -58,13 +58,13 @@ module "monitoring" {
 module "security" {
   source = "../modules/security"
 
-  name_prefix     = local.name_prefix
-  location        = var.location
-  rg_name         = azurerm_resource_group.security.name
-  tags            = local.base_tags
-  defender_plans  = var.defender_plans
+  name_prefix      = local.name_prefix
+  location         = var.location
+  rg_name          = azurerm_resource_group.security.name
+  tags             = local.base_tags
+  defender_plans   = var.defender_plans
   log_analytics_id = module.monitoring.log_analytics_workspace_id
-  spoke_rg_id     = azurerm_resource_group.spoke.id
+  spoke_rg_id      = azurerm_resource_group.spoke.id
 }
 
 # --- 4. Network (hub + spoke VNets, NSGs, UDRs, WAF) ----------------------
@@ -78,17 +78,19 @@ module "network" {
   rg_spoke_name = azurerm_resource_group.spoke.name
   tags          = local.base_tags
 
-  hub_cidr     = var.hub_cidr
-  spoke_cidr   = var.spoke_cidr
-  subnets      = var.subnets
+  hub_cidr   = var.hub_cidr
+  spoke_cidr = var.spoke_cidr
+  subnets    = var.subnets
 
-  # Azure Firewall always takes the 4th address of its /26 subnet (.4)
-  firewall_private_ip = cidrhost(var.subnets.hub_firewall, 4)
+  # Azure Firewall always takes the 4th address of its /26 subnet (.4);
+  # null when deploy_firewall=false (sandbox) so the UDR route is omitted
+  firewall_private_ip = var.deploy_firewall ? cidrhost(var.subnets.hub_firewall, 4) : null
 }
 
 # --- 5. Firewall (Premium/Standard + policy) ------------------------------
 
 module "firewall" {
+  count  = var.deploy_firewall ? 1 : 0
   source = "../modules/firewall"
 
   name_prefix      = local.name_prefix
@@ -108,19 +110,20 @@ module "firewall" {
 # --- 6. Connectivity (S2S VPN now, ExpressRoute-ready) --------------------
 
 module "connectivity" {
+  count  = var.deploy_connectivity ? 1 : 0
   source = "../modules/connectivity"
 
-  name_prefix      = local.name_prefix
-  location         = var.location
-  rg_name          = azurerm_resource_group.hub.name
-  tags             = local.base_tags
-  hub_vnet_id      = module.network.hub_vnet_id
-  gateway_subnet   = module.network.hub_subnet_ids["GatewaySubnet"]
-  mode             = var.connectivity_mode
-  vpn_gw_sku       = var.vpn_gw_sku
-  onprem_cidrs     = var.onprem_cidrs
-  onprem_asn       = var.onprem_asn
-  key_vault_id     = module.security.key_vault_id
+  name_prefix    = local.name_prefix
+  location       = var.location
+  rg_name        = azurerm_resource_group.hub.name
+  tags           = local.base_tags
+  hub_vnet_id    = module.network.hub_vnet_id
+  gateway_subnet = module.network.hub_subnet_ids["GatewaySubnet"]
+  mode           = var.connectivity_mode
+  vpn_gw_sku     = var.vpn_gw_sku
+  onprem_cidrs   = var.onprem_cidrs
+  onprem_asn     = var.onprem_asn
+  key_vault_id   = module.security.key_vault_id
 }
 
 # --- 7. Compute options (gated — docs/03) ---------------------------------
@@ -164,17 +167,17 @@ module "appservice" {
   count  = var.compute_options.appservice ? 1 : 0
   source = "../modules/appservice"
 
-  name_prefix      = local.name_prefix
-  location         = var.location
-  rg_name          = azurerm_resource_group.spoke.name
-  tags             = local.base_tags
-  vnet_id          = module.network.spoke_vnet_id
-  appsvc_subnet    = module.network.spoke_subnet_ids["appsvc"]
+  name_prefix              = local.name_prefix
+  location                 = var.location
+  rg_name                  = azurerm_resource_group.spoke.name
+  tags                     = local.base_tags
+  vnet_id                  = module.network.spoke_vnet_id
+  appsvc_subnet            = module.network.spoke_subnet_ids["appsvc"]
   allowed_access_subnet_id = module.network.spoke_subnet_ids["appgw"]
-  plan_sku         = var.appsvc_plan_sku
-  acr_id           = module.security.acr_id
-  key_vault_id     = module.security.key_vault_id
-  log_analytics_id = module.monitoring.log_analytics_workspace_id
+  plan_sku                 = var.appsvc_plan_sku
+  acr_id                   = module.security.acr_id
+  key_vault_id             = module.security.key_vault_id
+  log_analytics_id         = module.monitoring.log_analytics_workspace_id
 }
 
 module "vmss" {

@@ -7,12 +7,10 @@ param namePrefix string
 param location string
 param tags object
 
-@allowed(['dev', 'uat', 'prod'])
+@allowed(['dev', 'uat', 'prod', 'sandbox'])
 param environment string = 'dev'
 
 param caeSubnetId string
-param acrId string
-param keyVaultId string
 param logAnalyticsId string
 
 // --- Dedicated Log Analytics for the environment ----------------------------
@@ -40,7 +38,7 @@ resource cae 'Microsoft.App/managedEnvironments@2024-03-01' = {
     }
     vnetConfiguration: {
       infrastructureSubnetId: caeSubnetId
-      internalLoadBalancerEnabled: true
+      internal: true
     }
   }
 }
@@ -53,39 +51,14 @@ resource appIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2018-11-3
   tags: tags
 }
 
-resource acrRef 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = {
-  name: split(acrId, '/')[8]
-  scope: resourceGroup(split(acrId, '/')[4])
-}
-
-resource kvRef 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
-  name: split(keyVaultId, '/')[8]
-  scope: resourceGroup(split(keyVaultId, '/')[4])
-}
-
-resource acrPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(acrRef.id, appIdentity.id, 'acrpull')
-  scope: acrRef
-  properties: {
-    principalId: appIdentity.properties.principalId
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d') // AcrPull
-    principalType: 'ServicePrincipal'
-  }
-}
-
-resource kvUserRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(kvRef.id, appIdentity.id, 'kvsecretsuser')
-  scope: kvRef
-  properties: {
-    principalId: appIdentity.properties.principalId
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6') // Key Vault Secrets User
-    principalType: 'ServicePrincipal'
-  }
-}
+// AcrPull and Key Vault Secrets User for the identity are granted in
+// modules/rbac.bicep — the security RG, since Bicep forbids cross-RG role
+// assignment scope here (BCP139).
 
 // --- Reference app (image replaced by pipeline digest) ----------------------
 
-var minReplicas = environment == 'dev' ? 0 : 1
+// Scale to zero in dev/sandbox (free tier); one replica minimum elsewhere.
+var minReplicas = contains(['dev', 'sandbox'], environment) ? 0 : 1
 
 resource app 'Microsoft.App/containerApps@2024-03-01' = {
   name: 'ca-${namePrefix}-app'
@@ -112,16 +85,20 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           name: 'app'
           image: 'mcr.microsoft.com/appsvcs/sample/helloworld:latest' // replaced by pipeline digest
           resources: { cpu: json('0.5'), memory: '1Gi' }
-          readinessProbe: {
-            httpGet: { path: '/healthz', port: 8080 }
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          }
-          livenessProbe: {
-            httpGet: { path: '/healthz', port: 8080 }
-            initialDelaySeconds: 15
-            periodSeconds: 30
-          }
+          probes: [
+            {
+              type: 'Readiness'
+              httpGet: { path: '/healthz', port: 8080 }
+              initialDelaySeconds: 5
+              periodSeconds: 10
+            }
+            {
+              type: 'Liveness'
+              httpGet: { path: '/healthz', port: 8080 }
+              initialDelaySeconds: 15
+              periodSeconds: 30
+            }
+          ]
         }
       ]
       scale: {
@@ -160,3 +137,4 @@ output appFqdn string = app.properties.configuration.ingress.fqdn
 output appRevision string = app.properties.latestRevisionName
 output appIdentityId string = appIdentity.id
 output appIdentityClientId string = appIdentity.properties.clientId
+output principalId string = appIdentity.properties.principalId

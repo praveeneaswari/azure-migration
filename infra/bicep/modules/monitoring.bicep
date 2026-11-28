@@ -25,7 +25,7 @@ resource appi 'Microsoft.Insights/components@2020-02-02' = {
   tags: tags
   kind: 'web'
   properties: {
-    ApplicationType: 'web'
+    Application_Type: 'web'
     WorkspaceResourceId: law.id
   }
 }

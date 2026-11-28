@@ -3,12 +3,24 @@
 # ---------------------------------------------------------------------------
 
 variable "environment" {
-  description = "dev | uat | prod"
+  description = "dev | uat | prod | sandbox (sandbox = free-tier trial, see SANDBOX.md)"
   type        = string
   validation {
-    condition     = contains(["dev", "uat", "prod"], var.environment)
-    error_message = "environment must be dev, uat or prod."
+    condition     = contains(["dev", "uat", "prod", "sandbox"], var.environment)
+    error_message = "environment must be dev, uat, prod or sandbox."
   }
+}
+
+variable "deploy_firewall" {
+  description = "Deploy Azure Firewall. OFF in sandbox by default — firewall costs ~$840/mo; enable briefly for demos then turn off (SANDBOX.md)."
+  type        = bool
+  default     = true
+}
+
+variable "deploy_connectivity" {
+  description = "Deploy S2S VPN gateway. OFF in sandbox by default — gateway costs ~$137/mo and takes 30-45 min to create; enable briefly for demos then turn off (SANDBOX.md)."
+  type        = bool
+  default     = true
 }
 
 variable "location" {
@@ -33,9 +45,9 @@ variable "tags" {
   description = "Base tags applied to every resource."
   type        = map(string)
   default = {
-    workload          = "landing-zone"
+    workload           = "landing-zone"
     dataclassification = "internal"
-    managedby         = "terraform"
+    managedby          = "terraform"
   }
 }
 
@@ -67,17 +79,17 @@ variable "onprem_cidrs" {
 variable "subnets" {
   description = "Subnet CIDRs keyed by name (hub_* for hub, spoke_* for spoke)."
   type = object({
-    hub_firewall      = string # must be delegated name AzureFirewallSubnet
-    hub_gateway       = string # GatewaySubnet
-    hub_bastion       = string # AzureBastionSubnet
-    hub_shared        = string
-    spoke_appgw       = string
-    spoke_aks_nodes   = string
-    spoke_cae         = string
-    spoke_appsvc      = string
-    spoke_data        = string
-    spoke_mgmt        = string
-    spoke_workloads   = string
+    hub_firewall    = string # must be delegated name AzureFirewallSubnet
+    hub_gateway     = string # GatewaySubnet
+    hub_bastion     = string # AzureBastionSubnet
+    hub_shared      = string
+    spoke_appgw     = string
+    spoke_aks_nodes = string
+    spoke_cae       = string
+    spoke_appsvc    = string
+    spoke_data      = string
+    spoke_mgmt      = string
+    spoke_workloads = string
   })
 }
 
@@ -86,13 +98,13 @@ variable "subnets" {
 variable "compute_options" {
   description = "Enable/disable compute platforms. All four ship; management decides after pilot."
   type = object({
-    aks            = bool
+    aks           = bool
     containerapps = bool
     appservice    = bool
     vmss          = bool
   })
   default = {
-    aks            = true
+    aks           = true
     containerapps = true
     appservice    = true
     vmss          = true

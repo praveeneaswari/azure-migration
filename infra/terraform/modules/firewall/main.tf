@@ -45,7 +45,7 @@ resource "azurerm_firewall" "main" {
   name                = "afw-${var.name_prefix}-hub"
   location            = var.location
   resource_group_name = var.rg_name
-  sku_name            = "AZFW"
+  sku_name            = "AZFW_VNet" # azurerm 4.x valid value (was "AZFW")
   sku_tier            = var.sku
   ip_configuration {
     name                 = "fw-ipconfig"
@@ -83,40 +83,47 @@ resource "azurerm_firewall_policy_rule_collection_group" "network" {
   firewall_policy_id = azurerm_firewall_policy.main.id
   priority           = 100
 
-  # Azure platform DNS/metadata
-  network_rule {
-    name                  = "azure-platform-dns"
-    source_addresses      = concat(var.spoke_address_spaces, [var.hub_address_space])
-    destination_addresses = ["168.63.129.16"]
-    destination_ports     = ["53"]
-    protocols             = ["Udp"]
-  }
+  # azurerm 4.x: rules nest inside *_rule_collection blocks
+  network_rule_collection {
+    name     = "platform-and-hybrid"
+    action   = "Allow"
+    priority = 100
 
-  # Hybrid: on-prem
-  network_rule {
-    name                  = "to-onprem"
-    source_addresses      = var.spoke_address_spaces
-    destination_addresses = var.onprem_cidrs
-    destination_ports     = ["22", "53", "80", "443", "1433", "3306", "5432"]
-    protocols             = ["Tcp", "Udp"]
-  }
+    # Azure platform DNS/metadata
+    rule {
+      name                  = "azure-platform-dns"
+      source_addresses      = concat(var.spoke_address_spaces, [var.hub_address_space])
+      destination_addresses = ["168.63.129.16"]
+      destination_ports     = ["53"]
+      protocols             = ["Udp"]
+    }
 
-  # Controlled east-west between Azure VNets
-  network_rule {
-    name                  = "azure-vnet-eastwest"
-    source_addresses      = var.spoke_address_spaces
-    destination_addresses = ["172.16.0.0/12"]
-    destination_ports     = ["*"]
-    protocols             = ["Tcp", "Udp"]
-  }
+    # Hybrid: on-prem
+    rule {
+      name                  = "to-onprem"
+      source_addresses      = var.spoke_address_spaces
+      destination_addresses = var.onprem_cidrs
+      destination_ports     = ["22", "53", "80", "443", "1433", "3306", "5432"]
+      protocols             = ["Tcp", "Udp"]
+    }
 
-  # Time + package updates via egress
-  network_rule {
-    name                  = "internet-baseline"
-    source_addresses      = var.spoke_address_spaces
-    destination_addresses = ["Internet"]
-    destination_ports     = ["53", "123"]
-    protocols             = ["Tcp", "Udp"]
+    # Controlled east-west between Azure VNets
+    rule {
+      name                  = "azure-vnet-eastwest"
+      source_addresses      = var.spoke_address_spaces
+      destination_addresses = ["172.16.0.0/12"]
+      destination_ports     = ["*"]
+      protocols             = ["Tcp", "Udp"]
+    }
+
+    # Time + package updates via egress
+    rule {
+      name                  = "internet-baseline"
+      source_addresses      = var.spoke_address_spaces
+      destination_addresses = ["Internet"]
+      destination_ports     = ["53", "123"]
+      protocols             = ["Tcp", "Udp"]
+    }
   }
 }
 
@@ -125,79 +132,85 @@ resource "azurerm_firewall_policy_rule_collection_group" "application" {
   firewall_policy_id = azurerm_firewall_policy.main.id
   priority           = 200
 
-  # Azure platform + data plane
-  application_rule {
-    name = "azure-platform"
-    source_addresses = var.spoke_address_spaces
-    destination_fqdn_tags = ["AzureActiveDirectory", "AzureMonitor", "AzureSecurityCenter"]
-    destination_fqdns = [
-      "*.microsoft.com", "*.windows.net", "*.azure.com", "*.blob.core.windows.net",
-      "*.vault.azure.net", "*.data.azure.com", "login.microsoftonline.com",
-    ]
-    protocols {
-      port = "80"
-      type = "Http"
-    }
-    protocols {
-      port = "443"
-      type = "Https"
-    }
-  }
+  application_rule_collection {
+    name     = "egress-baseline"
+    action   = "Allow"
+    priority = 100
 
-  # OS patching
-  application_rule {
-    name             = "os-patching"
-    source_addresses = var.spoke_address_spaces
-    destination_fqdns = [
-      "packages.microsoft.com", "deb.debian.org", "archive.ubuntu.com",
-      "security.ubuntu.com", "cdn.npmjs.org",
-    ]
-    protocols {
-      port = "443"
-      type = "Https"
+    # Azure platform + data plane
+    rule {
+      name                  = "azure-platform"
+      source_addresses      = var.spoke_address_spaces
+      destination_fqdn_tags = ["AzureActiveDirectory", "AzureMonitor", "AzureSecurityCenter"]
+      destination_fqdns = [
+        "*.microsoft.com", "*.windows.net", "*.azure.com", "*.blob.core.windows.net",
+        "*.vault.azure.net", "*.data.azure.com", "login.microsoftonline.com",
+      ]
+      protocols {
+        port = "80"
+        type = "Http"
+      }
+      protocols {
+        port = "443"
+        type = "Https"
+      }
     }
-  }
 
-  # CI source + packages
-  application_rule {
-    name             = "ci-source"
-    source_addresses = var.spoke_address_spaces
-    destination_fqdns = [
-      "github.com", "*.githubusercontent.com", "*.githubassets.com", "ghcr.io",
-      "api.github.com",
-    ]
-    protocols {
-      port = "443"
-      type = "Https"
+    # OS patching
+    rule {
+      name             = "os-patching"
+      source_addresses = var.spoke_address_spaces
+      destination_fqdns = [
+        "packages.microsoft.com", "deb.debian.org", "archive.ubuntu.com",
+        "security.ubuntu.com", "cdn.npmjs.org",
+      ]
+      protocols {
+        port = "443"
+        type = "Https"
+      }
     }
-  }
 
-  # Container registries
-  application_rule {
-    name             = "registries"
-    source_addresses = var.spoke_address_spaces
-    destination_fqdns = [
-      "mcr.microsoft.com", "*.data.mcr.microsoft.com", "registry-1.docker.io",
-      "docker.io", "*.docker.io", "production.cloudflare.docker.com", "quay.io",
-      "*.azurecr.io",
-    ]
-    protocols {
-      port = "443"
-      type = "Https"
+    # CI source + packages
+    rule {
+      name             = "ci-source"
+      source_addresses = var.spoke_address_spaces
+      destination_fqdns = [
+        "github.com", "*.githubusercontent.com", "*.githubassets.com", "ghcr.io",
+        "api.github.com",
+      ]
+      protocols {
+        port = "443"
+        type = "Https"
+      }
     }
-  }
 
-  # App build ecosystems
-  application_rule {
-    name             = "build-ecosystems"
-    source_addresses = var.spoke_address_spaces
-    destination_fqdns = [
-      "pypi.org", "files.pythonhosted.org", "pythonhosted.org",
-      "nodejs.org", "registry.npmjs.org", "objects.githubusercontent.com",
-    ]
-    protocols {
-      port = "443"
-      type = "Https"
+    # Container registries
+    rule {
+      name             = "registries"
+      source_addresses = var.spoke_address_spaces
+      destination_fqdns = [
+        "mcr.microsoft.com", "*.data.mcr.microsoft.com", "registry-1.docker.io",
+        "docker.io", "*.docker.io", "production.cloudflare.docker.com", "quay.io",
+        "*.azurecr.io",
+      ]
+      protocols {
+        port = "443"
+        type = "Https"
+      }
+    }
+
+    # App build ecosystems
+    rule {
+      name             = "build-ecosystems"
+      source_addresses = var.spoke_address_spaces
+      destination_fqdns = [
+        "pypi.org", "files.pythonhosted.org", "pythonhosted.org",
+        "nodejs.org", "registry.npmjs.org", "objects.githubusercontent.com",
+      ]
+      protocols {
+        port = "443"
+        type = "Https"
+      }
     }
   }
 }
@@ -228,7 +241,7 @@ resource "azurerm_monitor_diagnostic_setting" "firewall" {
   enabled_log {
     category = "AzureFirewallDnsProxy"
   }
-  metric {
+  enabled_metric {
     category = "AllMetrics"
   }
 }

@@ -8,9 +8,6 @@ param location string
 param tags object
 param gatewaySubnetId string
 
-@allowed(['vpn', 'expressroute'])
-param mode string = 'vpn'
-
 param vpnGwSku string = 'VpnGw1'
 param onpremCidrs array
 
@@ -77,6 +74,10 @@ resource vpngw 'Microsoft.Network/virtualNetworkGateways@2024-05-01' = {
 
 // --- Local network gateways + connections ----------------------------------
 
+// Note on virtualNetworkGateway1/localNetworkGateway2: ARM expects the
+// SubResource shape { id } here (the same payload Terraform sends); Bicep's
+// 2024-05-01 type models the full gateway and asks for "properties" — a known
+// type inaccuracy (BCP035), so the warnings below are expected and safe.
 resource lgw 'Microsoft.Network/localNetworkGateways@2024-05-01' = [for (ip, i) in onpremGatewayIps: {
   name: 'lgw-${namePrefix}-dc-${i}'
   location: location
@@ -129,4 +130,6 @@ resource conns 'Microsoft.Network/connections@2024-05-01' = [for (ip, i) in onpr
 // }
 
 output gatewayId string = vpngw.id
-output connectionIds array = [for c in conns: c.id]
+// BCP144: index the collection — direct collection references are not
+// supported in output expressions.
+output connectionIds array = [for i in range(0, length(onpremGatewayIps)): conns[i].id]

@@ -43,7 +43,7 @@ resource "azurerm_monitor_action_group" "platform" {
 
   sms_receiver {
     name         = "platform-oncall-sms"
-    country_code = "60" # Malaysia
+    country_code = "60"       # Malaysia
     phone_number = "12345678" # fill in
   }
 }
@@ -58,8 +58,8 @@ variable "alert_scopes" {
 }
 
 variable "subscription_id" {
-  type        = string
-  default     = ""
+  type    = string
+  default = ""
 }
 
 resource "azurerm_monitor_metric_alert" "firewall_health" {
@@ -110,9 +110,9 @@ resource "azurerm_monitor_metric_alert" "vpn_tunnel_down" {
 
 resource "azurerm_monitor_activity_log_alert" "nsg_rule_denied" {
   name                = "alert-${var.name_prefix}-nsg-deny-spike"
+  location            = "global" # azurerm 4.x: required (activity log alerts are global)
   resource_group_name = var.rg_name
   description         = "Suspicious deny activity on NSGs"
-  severity            = 3
   scopes              = ["/subscriptions/${var.subscription_id}"]
   tags                = var.tags
 
@@ -136,21 +136,26 @@ resource "azurerm_network_watcher" "main" {
 }
 
 resource "azurerm_network_watcher_flow_log" "spoke" {
-  name                = "nsgflow-${var.name_prefix}-spoke"
+  name                 = "nsgflow-${var.name_prefix}-spoke"
   network_watcher_name = azurerm_network_watcher.main.name
   resource_group_name  = var.rg_name
   target_resource_id   = var.spoke_nsg_id # wired from root
   storage_account_id   = var.flow_log_storage_id
   enabled              = true
-  retention            = 30
   tags                 = var.tags
+
+  # azurerm 4.x: retention is a block now (retention attr removed)
+  retention_policy {
+    enabled = true
+    days    = 30
+  }
 
   traffic_analytics {
     enabled               = true
     workspace_id          = azurerm_log_analytics_workspace.main.workspace_id
     workspace_region      = azurerm_log_analytics_workspace.main.location
     workspace_resource_id = azurerm_log_analytics_workspace.main.id
-    interval_in_minutes  = 10
+    interval_in_minutes   = 10
   }
 }
 

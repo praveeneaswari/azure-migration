@@ -96,10 +96,10 @@ resource "azurerm_linux_virtual_machine_scale_set" "main" {
     primary = true
 
     ip_configuration {
-      name                                         = "ipconfig"
-      primary                                      = true
-      subnet_id                                    = var.workload_subnet
-      load_balancer_backend_address_pool_ids       = [azurerm_lb_backend_address_pool.app.id]
+      name                                   = "ipconfig"
+      primary                                = true
+      subnet_id                              = var.workload_subnet
+      load_balancer_backend_address_pool_ids = [azurerm_lb_backend_address_pool.app.id]
     }
   }
 
@@ -112,6 +112,7 @@ resource "azurerm_linux_virtual_machine_scale_set" "main" {
 
   automatic_os_upgrade_policy {
     enable_automatic_os_upgrade = true
+    disable_automatic_rollback  = true # azurerm 4.x: required alongside enable_
   }
 
   rolling_upgrade_policy {
@@ -191,12 +192,12 @@ resource "azurerm_lb_rule" "http" {
   frontend_ip_configuration_name = "fe-${var.name_prefix}"
   backend_address_pool_ids       = [azurerm_lb_backend_address_pool.app.id]
   probe_id                       = azurerm_lb_probe.http.id
-  enable_tcp_reset               = true
+  tcp_reset_enabled              = true # azurerm 4.x rename (was enable_tcp_reset)
 }
 
 # --- Update Manager schedule (docs/05 continuous patch) --------------------
 
-resource "azurerm_monitor_alert" "vm_patch_noncompliant" {
+resource "azurerm_monitor_metric_alert" "vm_patch_noncompliant" {
   name                = "alert-${var.name_prefix}-vm-patch-noncompliant"
   resource_group_name = var.rg_name
   scopes              = [azurerm_linux_virtual_machine_scale_set.main.id]

@@ -16,7 +16,7 @@ output "spoke_vnet_id" {
 }
 
 output "firewall_private_ip" {
-  value = module.firewall.private_ip
+  value = try(module.firewall[0].private_ip, null)
 }
 
 output "key_vault_uri" {

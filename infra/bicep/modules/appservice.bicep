@@ -12,7 +12,6 @@ param allowedAccessSubnetId string
 
 param planSku string = 'P1v3'
 param acrId string
-param keyVaultId string
 param logAnalyticsId string
 
 var alwaysOn = planSku != 'B1v3'
@@ -39,7 +38,7 @@ resource plan 'Microsoft.Web/serverFarms@2023-12-01' = {
   }
   properties: {
     reserved: true // Linux
-    zoneBalancing: zoneBalanced
+    zoneRedundant: zoneBalanced
   }
 }
 
@@ -56,30 +55,9 @@ resource acrRef 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = {
   scope: resourceGroup(split(acrId, '/')[4])
 }
 
-resource kvRef 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
-  name: split(keyVaultId, '/')[8]
-  scope: resourceGroup(split(keyVaultId, '/')[4])
-}
-
-resource acrPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(acrRef.id, appIdentity.id, 'acrpull')
-  scope: acrRef
-  properties: {
-    principalId: appIdentity.properties.principalId
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d') // AcrPull
-    principalType: 'ServicePrincipal'
-  }
-}
-
-resource kvUserRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(kvRef.id, appIdentity.id, 'kvsecretsuser')
-  scope: kvRef
-  properties: {
-    principalId: appIdentity.properties.principalId
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6') // Key Vault Secrets User
-    principalType: 'ServicePrincipal'
-  }
-}
+// AcrPull and Key Vault Secrets User for the identity are granted in
+// modules/rbac.bicep — the security RG, since Bicep forbids cross-RG role
+// assignment scope here (BCP139).
 
 // --- Web app (production slot) ----------------------------------------------
 
@@ -100,7 +78,7 @@ resource web 'Microsoft.Web/sites@2023-12-01' = {
       ftpsState: 'Disabled'
       minTlsVersion: '1.2'
       http20Enabled: true
-      vnetImagePullEnabled: true
+      acrUseManagedIdentityCreds: true // pull via AcrPull-granted UAI (no admin creds)
       vnetRouteAllEnabled: true
       linuxFxVersion: 'DOCKER|${acrRef.properties.loginServer}/sample/app:latest'
       ipSecurityRestrictionsDefaultAction: 'Deny'
@@ -118,9 +96,6 @@ resource web 'Microsoft.Web/sites@2023-12-01' = {
       appSettings: [
         { name: 'DOCKER_ENABLE_CI', value: 'true' }
       ]
-      appLogsConfiguration: {
-        destination: 'file-system'
-      }
     }
   }
 }
@@ -154,6 +129,7 @@ resource staging 'Microsoft.Web/sites/slots@2023-12-01' = {
       ftpsState: 'Disabled'
       minTlsVersion: '1.2'
       http20Enabled: true
+      acrUseManagedIdentityCreds: true
       linuxFxVersion: 'DOCKER|${acrRef.properties.loginServer}/sample/app:latest'
       appSettings: [
         { name: 'WEBSITE_SLOT_SWAP_PHASE', value: 'false' }

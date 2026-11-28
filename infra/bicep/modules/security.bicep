@@ -1,6 +1,7 @@
-// security.bicep — Key Vault (RBAC), ACR (no admin), Azure Policy baseline,
-// Defender plans, diagnostics. Mirrors infra/terraform/modules/security
-// (docs/05 §1).
+// security.bicep — Key Vault (RBAC), ACR (no admin), Defender plans,
+// diagnostics. Mirrors infra/terraform/modules/security (docs/05 §1).
+// Azure Policy definitions/assignments live in main.bicep (subscription
+// scope — BCP135); compute identity grants live in rbac.bicep (BCP139).
 
 targetScope = 'resourceGroup'
 
@@ -8,7 +9,6 @@ param namePrefix string
 param location string
 param tags object
 param logAnalyticsId string
-param spokeRgId string
 
 param defenderPlans object = {
   virtualMachines: true
@@ -55,7 +55,8 @@ resource kvRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deplo
 }
 
 // The deploying principal (pipeline OIDC identity) gets secrets officer via
-// the role assignment above; app identities get Secrets User per module.
+// the role assignment above; compute identities get AcrPull / Secrets User
+// via modules/rbac.bicep (this file's scope is the ACR/KV resource group).
 
 // --- Azure Container Registry -------------------------------------------------
 
@@ -67,100 +68,21 @@ resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
   properties: {
     adminUserEnabled: false
     publicNetworkAccess: 'Enabled'
-    policies: {
+    // Quarantine/export/trust/retention are Premium-only in Azure — same
+    // gating as infra/terraform/modules/security (enabled for nw-prod).
+    policies: namePrefix == 'nw-prod' ? {
       quarantinePolicy: { status: 'enabled' }
       retentionPolicy: { days: 30, status: 'enabled' }
       trustPolicy: { type: 'Notary' }
-      exportPolicy: { enabled: true }
-    }
+      exportPolicy: { status: 'enabled' }
+    } : null
     zoneRedundancy: namePrefix == 'nw-prod' ? 'Enabled' : 'Disabled'
   }
 }
 
-// --- Azure Policy baseline (deny public NIC IP, deny public blob) -----------
-
-resource denyPublicNic 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {
-  name: 'deny-public-nic-ip'
-  properties: {
-    policyType: 'Custom'
-    mode: 'All'
-    displayName: 'Deny public IP on NICs'
-    description: 'Workload NICs must not carry public IPs (egress via firewall only).'
-    policyRule: {
-      if: {
-        allOf: [
-          { field: 'type', equals: 'Microsoft.Network/networkInterfaces' }
-          { field: 'Microsoft.Network/networkInterfaces/ipconfigurations[*].publicIpAddress.id', notEquals: '' }
-        ]
-      }
-      then: { effect: 'deny' }
-    }
-  }
-}
-
-resource denyPublicBlob 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {
-  name: 'deny-blob-public-access'
-  properties: {
-    policyType: 'Custom'
-    mode: 'Indexed'
-    displayName: 'Deny public blob access'
-    description: 'Storage accounts must not allow blob public access.'
-    policyRule: {
-      if: {
-        allOf: [
-          { field: 'type', equals: 'Microsoft.Storage/storageAccounts' }
-          { field: 'Microsoft.Storage/storageAccounts/allowBlobPublicAccess', notEquals: 'false' }
-        ]
-      }
-      then: { effect: 'deny' }
-    }
-  }
-}
-
-resource requireTags 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {
-  name: 'require-standard-tags'
-  properties: {
-    policyType: 'Custom'
-    mode: 'Indexed'
-    displayName: 'Require environment tag'
-    policyRule: {
-      if: { field: 'tags[\'environment\']', exists: 'false' }
-      then: { effect: 'audit' }
-    }
-  }
-}
-
-// Assign to the spoke RG via extension (spoke RG is in another scope here,
-// so we create a deployment at that scope from root instead — see main.bicep
-// comment. For simplicity, assignment happens at subscription level below.)
-
-resource subAssignNic 'Microsoft.Authorization/policyAssignments@2022-06-01' = {
-  name: 'baseline-nic-${namePrefix}'
-  properties: {
-    displayName: 'Baseline: deny public NIC IP'
-    policyDefinitionId: denyPublicNic.id
-  }
-}
-
-resource subAssignBlob 'Microsoft.Authorization/policyAssignments@2022-06-01' = {
-  name: 'baseline-blob-${namePrefix}'
-  properties: {
-    displayName: 'Baseline: deny public blob access'
-    policyDefinitionId: denyPublicBlob.id
-  }
-}
-
-resource subAssignTags 'Microsoft.Authorization/policyAssignments@2022-06-01' = {
-  name: 'baseline-tags-${namePrefix}'
-  properties: {
-    displayName: 'Baseline: require environment tag'
-    policyDefinitionId: requireTags.id
-  }
-}
-
 // --- Defender plans (docs/05 §1) ---------------------------------------------
-// Pricing resources are subscription-scoped; created via extension from root.
-// Mapping mirrors azurerm_security_center_subscription_pricing resource_type.
+// Microsoft.Security/pricings is valid at RG scope; mapping mirrors
+// azurerm_security_center_subscription_pricing resource_type.
 
 var defenderResourceTypes = {
   virtualMachines: 'VirtualMachines'
@@ -176,8 +98,8 @@ var defenderResourceTypes = {
 }
 
 resource defenderPricing 'Microsoft.Security/pricings@2024-01-01' = [
-  for (k, v) in defenderResourceTypes: if (defenderPlans[k] == true) {
-    name: v
+  for item in items(defenderResourceTypes): if (defenderPlans[item.key] == true) {
+    name: item.value
     properties: { pricingTier: 'Standard' }
   }
 ]

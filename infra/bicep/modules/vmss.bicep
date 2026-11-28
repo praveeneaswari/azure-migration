@@ -11,8 +11,7 @@ param workloadSubnetId string
 
 param vmSku string = 'Standard_D4s_v5'
 param instances int = 2
-param keyVaultId string
-param logAnalyticsId string
+param adminUsername string = 'azureadmin'
 
 // Baseline hardened image — replace with Packer/Azure Migrate image
 param image object = {
@@ -30,20 +29,8 @@ resource vmssIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2018-11-
   tags: tags
 }
 
-resource kvRef 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
-  name: split(keyVaultId, '/')[8]
-  scope: resourceGroup(split(keyVaultId, '/')[4])
-}
-
-resource kvUserRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(kvRef.id, vmssIdentity.id, 'kvsecretsuser')
-  scope: kvRef
-  properties: {
-    principalId: vmssIdentity.properties.principalId
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6') // Key Vault Secrets User
-    principalType: 'ServicePrincipal'
-  }
-}
+// Key Vault Secrets User is granted in modules/rbac.bicep — the security RG,
+// since Bicep forbids cross-RG role assignment scope here (BCP139).
 
 // --- Internal load balancer ---------------------------------------------------
 
@@ -134,7 +121,7 @@ resource vmss 'Microsoft.Compute/virtualMachineScaleSets@2024-07-01' = {
       }
       osProfile: {
         computerNamePrefix: '${namePrefix}vm'
-        adminUsername: 'azureadmin'
+        adminUsername: adminUsername
         linuxConfiguration: {
           disablePasswordAuthentication: true
           provisionVMAgent: true

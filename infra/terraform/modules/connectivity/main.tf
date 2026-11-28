@@ -71,7 +71,7 @@ resource "azurerm_virtual_network_gateway" "main" {
   type                = "Vpn"
   vpn_type            = "RouteBased"
   sku                 = var.vpn_gw_sku
-  enable_bgp          = true
+  bgp_enabled         = true
   active_active       = length(var.onprem_gateway_ips) > 1 && var.vpn_gw_sku == "VpnGw2"
 
   ip_configuration {
@@ -104,7 +104,7 @@ resource "azurerm_local_network_gateway" "onprem" {
   location            = var.location
   resource_group_name = var.rg_name
   address_space       = [var.onprem_cidrs[count.index % length(var.onprem_cidrs)]]
-  gateway_address      = var.onprem_gateway_ips[count.index]
+  gateway_address     = var.onprem_gateway_ips[count.index]
   bgp_settings {
     asn                 = var.onprem_asn
     bgp_peering_address = var.bgp_peer_ip
@@ -122,7 +122,7 @@ resource "azurerm_virtual_network_gateway_connection" "onprem" {
   virtual_network_gateway_id         = azurerm_virtual_network_gateway.main.id
   local_network_gateway_id           = azurerm_local_network_gateway.onprem[count.index].id
   shared_key                         = local.vpn_shared_key # from Key Vault
-  enable_bgp                         = true
+  bgp_enabled                        = true
   connection_protocol                = "IKEv2"
   use_policy_based_traffic_selectors = false
 

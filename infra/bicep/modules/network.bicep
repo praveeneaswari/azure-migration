@@ -6,14 +6,15 @@ targetScope = 'resourceGroup'
 param namePrefix string
 param location string
 param tags object
-param hubRgName string
-param spokeRgName string
 param hubCidr string
 param spokeCidr string
 param subnets object
 param firewallPrivateIp string
 
-// --- VNets (hub lives in hub RG via extension resource) --------------------
+// --- VNets -------------------------------------------------------------------
+// Both VNets deploy into the spoke RG here (single Bicep module scope);
+// Terraform splits hub -> hub RG per docs/02 §1. The hub-RG firewall and VPN
+// gateway reference these subnets cross-resource-group by ID.
 
 resource hubVnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   name: 'vnet-${namePrefix}-hub'
@@ -370,7 +371,9 @@ resource egressRt 'Microsoft.Network/routeTables@2024-05-01' = {
   tags: tags
   properties: {
     disableBgpRoutePropagation: true
-    routes: [
+    // no default route when firewallPrivateIp is '' (sandbox, no firewall) —
+    // egress goes direct, NSGs still enforce (SANDBOX.md)
+    routes: firewallPrivateIp != '' ? [
       {
         name: 'default-to-firewall'
         properties: {
@@ -379,7 +382,7 @@ resource egressRt 'Microsoft.Network/routeTables@2024-05-01' = {
           nextHopIpAddress: firewallPrivateIp
         }
       }
-    ]
+    ] : []
   }
 }
 

@@ -71,22 +71,44 @@ resource "azurerm_linux_web_app" "main" {
     identity_ids = [azurerm_user_assigned_identity.app.id]
   }
 
+  # azurerm 4.x: VNet integration is a top-level attribute (no site_config
+  # virtual_network_subnet_id / vnet_integration_enabled any more)
+  virtual_network_subnet_id = var.appsvc_subnet # delegated Microsoft.Web/serverFarms
+
   site_config {
-    always_on             = var.plan_sku != "B1v3" # B1 has no always-on
-    ftps_state            = "Disabled"
-    min_tls_version       = "1.2"
-    http2_enabled         = true
-    vnet_integration_enabled = true
-    virtual_network_subnet_id = var.appsvc_subnet # VNet integration directly
+    always_on           = true
+    ftps_state          = "Disabled"
+    minimum_tls_version = "1.2"
+    http2_enabled       = true
+
+    # ACR pull via the user-assigned identity (docs/03 Option C)
+    container_registry_use_managed_identity       = true
+    container_registry_managed_identity_client_id = azurerm_user_assigned_identity.app.client_id
+
+    # Access restriction: only the App Gateway subnet reaches the app directly
+    # (azurerm 4.x: inline ip_restriction replaces azurerm_app_service_access_restriction)
+    ip_restriction_default_action = "Deny"
+
+    ip_restriction {
+      name                      = "allow-appgw"
+      priority                  = 100
+      action                    = "Allow"
+      virtual_network_subnet_id = var.allowed_access_subnet_id
+    }
 
     application_stack {
       docker_image_name   = "sample/app" # replaced by pipeline
       docker_registry_url = "https://${data.azurerm_container_registry.acr.login_server}"
     }
+  }
 
-    app_service_logs {
-      disk_quota_mb         = 25
-      retention_period_days = 7
+  # azurerm 4.x: http logs live in the top-level logs block
+  logs {
+    http_logs {
+      file_system {
+        retention_in_days = 7
+        retention_in_mb   = 25
+      }
     }
   }
 
@@ -104,7 +126,7 @@ data "azurerm_container_registry" "acr" {
 
 resource "azurerm_linux_web_app_slot" "staging" {
   name           = "staging"
-  web_app_id     = azurerm_linux_web_app.main.id
+  app_service_id = azurerm_linux_web_app.main.id # azurerm 4.x rename (was web_app_id)
   https_only     = true
   tags           = var.tags
 
@@ -114,10 +136,19 @@ resource "azurerm_linux_web_app_slot" "staging" {
   }
 
   site_config {
-    always_on           = var.plan_sku != "B1v3"
+    always_on           = true
     ftps_state          = "Disabled"
-    min_tls_version     = "1.2"
+    minimum_tls_version = "1.2"
     http2_enabled       = true
+
+    ip_restriction_default_action = "Deny"
+
+    ip_restriction {
+      name                      = "allow-appgw"
+      priority                  = 100
+      action                    = "Allow"
+      virtual_network_subnet_id = var.allowed_access_subnet_id
+    }
 
     application_stack {
       docker_image_name   = "sample/app"
@@ -131,16 +162,11 @@ resource "azurerm_linux_web_app_slot" "staging" {
 }
 
 # Access restriction: only the App Gateway subnet may reach the app directly
+# (declared inline in site_config above — azurerm 4.x has no
+# azurerm_app_service_access_restriction resource)
 variable "allowed_access_subnet_id" {
   description = "Subnet allowed direct access (appgw subnet)."
   type        = string
-}
-
-resource "azurerm_app_service_access_restriction" "main" {
-  name                = "restrict-${var.name_prefix}-appgw"
-  web_app_id          = azurerm_linux_web_app.main.id
-  subnet_id           = var.allowed_access_subnet_id
-  priority            = 100
 }
 
 # --- Diagnostics ------------------------------------------------------------
@@ -159,7 +185,7 @@ resource "azurerm_monitor_diagnostic_setting" "web" {
   enabled_log {
     category = "AppServiceAuditLogs"
   }
-  metric {
+  enabled_metric {
     category = "AllMetrics"
   }
 }
