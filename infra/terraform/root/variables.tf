@@ -12,13 +12,13 @@ variable "environment" {
 }
 
 variable "deploy_firewall" {
-  description = "Deploy Azure Firewall. OFF in sandbox by default — firewall costs ~$840/mo; enable briefly for demos then turn off (SANDBOX.md)."
+  description = "Deploy Azure Firewall. OFF in sandbox + dev/uat by default (cost audit, docs/08 §2) — ~$840/mo; enable briefly for test windows then off. ON in prod."
   type        = bool
   default     = true
 }
 
 variable "deploy_connectivity" {
-  description = "Deploy S2S VPN gateway. OFF in sandbox by default — gateway costs ~$137/mo and takes 30-45 min to create; enable briefly for demos then turn off (SANDBOX.md)."
+  description = "Deploy S2S VPN gateway. OFF in sandbox + dev/uat by default (cost audit, docs/08 §2) — ~$137/mo, 30-45 min to create; enable briefly for hybrid test windows. ON in prod."
   type        = bool
   default     = true
 }

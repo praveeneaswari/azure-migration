@@ -24,11 +24,29 @@ param subnets = {
   spokeWorkloads: '172.19.10.0/24'
 }
 
+// Cost audit (docs/08 §2): no firewall / no VPN gateway in dev (~$977/mo
+// saved); VMSS off — enable briefly for demos. Free Cloud Posture only.
+param deployFirewall = false
+param deployConnectivity = false
+
 // Decision deferred — all four built (docs/03)
 param deployAks = true
 param deployContainerApps = true
 param deployAppService = true
-param deployVmss = true
+param deployVmss = false
+
+param defenderPlans = {
+  virtualMachines: false
+  containers: false
+  appServices: false
+  storageAccounts: false
+  keyVaults: false
+  sqlServers: false
+  kubernetesService: false
+  containerRegistry: false
+  dns: false
+  cloudPosture: true
+}
 
 param firewallSku = 'Standard'
 param vpnGwSku = 'VpnGw1'

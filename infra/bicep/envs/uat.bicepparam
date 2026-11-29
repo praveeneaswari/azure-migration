@@ -24,6 +24,11 @@ param subnets = {
   spokeWorkloads: '172.20.10.0/24'
 }
 
+// Cost audit (docs/08 §2): no always-on firewall / VPN gateway in uat
+// (~$977/mo saved) — enable for release-candidate test windows only.
+param deployFirewall = false
+param deployConnectivity = false
+
 param deployAks = true
 param deployContainerApps = true
 param deployAppService = true

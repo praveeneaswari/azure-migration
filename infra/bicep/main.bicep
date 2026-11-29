@@ -42,8 +42,9 @@ param deployContainerApps bool = true
 param deployAppService bool = true
 param deployVmss bool = true
 
-// Expensive platform pieces — OFF in sandbox (SANDBOX.md cost table):
-// firewall ~$840/mo, VPN gateway ~$137/mo. Enable briefly for demos, then off.
+// Expensive platform pieces — OFF in sandbox (SANDBOX.md) and in dev/uat
+// (cost audit, docs/08 §2): firewall ~$840/mo, VPN gateway ~$137/mo.
+// Enable briefly for test windows, then off. ON in prod.
 param deployFirewall bool = true
 param deployConnectivity bool = true
 

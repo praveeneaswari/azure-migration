@@ -21,6 +21,8 @@ stage** (SonarQube, SAST, SCA, container scanning, image signing, DAST, WAF, Def
 | 5 | [docs/05-Security-by-Design.md](docs/05-Security-by-Design.md) | Security + engineers | **Security at every stage**: tool placement matrix (SonarQube/SAST/SCA/scanning/signing/DAST/WAF/Defender/Sentinel), threat model, vuln SLAs |
 | 6 | [docs/06-Migration-Runbook.md](docs/06-Migration-Runbook.md) | Delivery team | Discovery, assessment, waves, cutover, rollback, hypercare, RACI |
 | 7 | [docs/07-Management-Deck.md](docs/07-Management-Deck.md) | Management | Slide-by-slide presentation outline with talking points |
+| 8 | [docs/08-Cost-Governance.md](docs/08-Cost-Governance.md) | Management + platform | **Cost audit of this package**: trims applied (−87% non-prod run-rate), weekend start/stop design, standing cost controls |
+| 9 | [docs/09-Agent-Rollout.md](docs/09-Agent-Rollout.md) | Platform + management | **Autonomous rollout** — can an AI agent deploy this from git with no manual fiddling? Verdict, runbook, safety rails |
 
 ## Code
 
@@ -29,7 +31,8 @@ stage** (SonarQube, SAST, SCA, container scanning, image signing, DAST, WAF, Def
 | `infra/terraform/` | Terraform for the full landing zone + all 4 compute options | `root/main.tf` wires modules behind `compute_options` flags so only chosen options deploy |
 | `infra/bicep/` | Bicep equivalent of the Terraform above | Same flags via `deployAks` / `deployContainerApps` / `deployAppService` / `deployVmss` params |
 | `pipelines/azure-devops/` | Azure DevOps YAML: Terraform, Bicep, app build→release | Includes SAST/SCA/image-scan/DAST stages with quality gates |
-| `pipelines/github-actions/` | GitHub Actions equivalents | OIDC federation to Azure, same security gates |
+| `pipelines/github-actions/` | GitHub Actions equivalents | OIDC federation to Azure, same security gates + **P5 weekend start/stop** |
+| `automation/` | Scheduled ops scripts | `nonprod-start-stop.ps1` — deallocates dev/uat AKS + VMSS on Fri, starts Mon (docs/08 §3) |
 | `security/` | Security-as-code configs | gitleaks, SonarQube project, Trivy policy, Kyverno admission policies, OPA/Conftest plan policies |
 | `sample-app/` | Reference microservice (Python) | Used by the pipelines: Dockerfile, K8s manifests, ACA manifest |
 

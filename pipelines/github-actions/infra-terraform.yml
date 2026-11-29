@@ -16,11 +16,25 @@ on:
     branches: [main]
     paths:
       - 'infra/terraform/**'
+  # On-demand rollout — a human, a cron or an AI agent can drive any env
+  # straight from git (docs/09): gh workflow run infra-terraform.yml -f environment=dev
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to apply'
+        type: choice
+        options: [dev, uat, prod]
+        default: dev
 
 permissions:
   id-token: write # OIDC federated credential
   contents: read
   pull-requests: write # plan comment
+
+# One rollout at a time per repo
+concurrency:
+  group: terraform-platform-${{ github.event.inputs.environment || 'pipeline' }}
+  cancel-in-progress: false
 
 env:
   TF_VERSION: '1.9.8'
@@ -99,6 +113,10 @@ jobs:
       - name: detect target env from changed files
         id: env
         run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "env=${{ inputs.environment }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           CHANGED=$(git diff --name-only origin/${{ github.base_ref || 'main' }} HEAD -- 'infra/terraform/root/envs/' || true)
           ENV=$(echo "$CHANGED" | grep -oE '(dev|uat|prod)\.tfvars' | head -1 | sed 's/.tfvars//')
           echo "env=${ENV:-dev}" >> "$GITHUB_OUTPUT"
@@ -139,7 +157,10 @@ jobs:
   apply-dev:
     name: 'apply → dev'
     needs: plan
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # merge to main (auto) or on-demand dispatch for dev (docs/09)
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev')
     runs-on: ubuntu-latest
     environment: lz-dev # no protection rules — auto (docs/04 §2)
     steps:
@@ -160,7 +181,13 @@ jobs:
 
   apply-uat:
     name: 'apply → uat'
-    needs: apply-dev
+    needs: [plan, apply-dev]
+    # runs when dev succeeded (or was skipped for a direct uat dispatch)
+    if: >-
+      always() && !cancelled() &&
+      (needs.apply-dev.result == 'success' || needs.apply-dev.result == 'skipped') &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'workflow_dispatch' && inputs.environment == 'uat'))
     runs-on: ubuntu-latest
     environment: lz-uat # required reviewers: 1 (docs/04 §2)
     steps:
@@ -181,7 +208,13 @@ jobs:
 
   apply-prod:
     name: 'apply → prod'
-    needs: apply-uat
+    needs: [plan, apply-uat]
+    # runs when uat succeeded (or was skipped for a direct prod dispatch)
+    if: >-
+      always() && !cancelled() &&
+      (needs.apply-uat.result == 'success' || needs.apply-uat.result == 'skipped') &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'workflow_dispatch' && inputs.environment == 'prod'))
     runs-on: ubuntu-latest
     environment: lz-prod # required reviewers: 2 (docs/04 §2)
     steps:

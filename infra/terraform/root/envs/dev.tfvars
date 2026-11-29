@@ -23,18 +23,40 @@ subnets = {
   spoke_workloads = "172.19.10.0/24"
 }
 
-# Decision deferred — all four built (docs/03). Disable to trim dev cost.
+# Cost audit (docs/08 §2): dev runs no firewall / no VPN gateway (~$977/mo
+# saved) and VMSS off by default. Flip flags on briefly for demos, then off.
+deploy_firewall     = false
+deploy_connectivity = false
+
+# Decision deferred — all four built (docs/03). VMSS off in dev by default
+# (enable to demo the rehost path; docs/08 §2).
 compute_options = {
   aks           = true
   containerapps = true
   appservice    = true
-  vmss          = true
+  vmss          = false
 }
 
 firewall_sku      = "Standard"
 vpn_gw_sku        = "VpnGw1"
 connectivity_mode = "vpn"
 onprem_asn        = 65001
+
+# Cost audit (docs/08 §2): dev pays only for the free Cloud Posture plan —
+# Secure Score + policies stay on, per-resource Defender billing does not.
+# uat/prod keep every plan (pre-prod security validation, docs/05 §1).
+defender_plans = {
+  virtual_machines   = false
+  containers         = false
+  app_services       = false
+  storage_accounts   = false
+  key_vaults         = false
+  sql_servers        = false
+  kubernetes_service = false
+  container_registry = false
+  dns                = false
+  cloud_posture      = true
+}
 
 vm_sku          = "Standard_D2s_v5" # smaller in dev
 aks_node_count  = 2

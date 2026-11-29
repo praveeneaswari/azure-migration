@@ -43,6 +43,10 @@ az account set --subscription <your-subscription-id>
 | ACR Standard | **~$5** | image registry |
 | App Insights, alerts | **free tier** | monitoring |
 
+> dev/uat run the same cost discipline on a schedule: P5 stops their AKS/VMSS
+> every Friday 20:00 SGT and starts it Monday 08:00 SGT — full audit and
+> savings in [docs/08-Cost-Governance.md](docs/08-Cost-Governance.md).
+
 ## 3. What is OFF by default (demo toggles — SANDBOX.md §5)
 
 | Piece | Run-rate | Sandbox hourly cost |

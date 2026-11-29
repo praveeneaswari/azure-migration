@@ -23,6 +23,11 @@ subnets = {
   spoke_workloads = "172.20.10.0/24"
 }
 
+# Cost audit (docs/08 §2): uat runs no always-on firewall / VPN gateway
+# (~$977/mo saved) — enable both only for release-candidate test windows.
+deploy_firewall     = false
+deploy_connectivity = false
+
 compute_options = {
   aks           = true
   containerapps = true

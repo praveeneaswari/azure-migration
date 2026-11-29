@@ -48,6 +48,7 @@ Azure Migrate after phase 1 — present the framework now, exact figures after a
 **Message:** pay-as-you-go with guardrails; exact numbers after assessment.
 - Framework table (HLD §8): platform fixed cost per env, per-app compute by option, data, egress
 - Guardrails: budgets+alerts, tag-enforced showback, non-prod scheduled shutdown
+- Proof: cost audit (docs/08) already cut the non-prod run-rate ≈ **−87%** (≈ $2,510 → ≈ $335/mo) with zero design compromise
 - Notes: give one worked example *fill* (e.g. "one2-vCPU app: on-prem amortised RM X vs Azure RM Y").
 
 ### Slide 8 — Timeline & gates

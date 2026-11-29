@@ -50,6 +50,7 @@ Implemented as Azure DevOps **Environments** (approvals/checks) and GitHub **Env
 | P2 | **Bicep platform** | `bicep-infra.yml` | PR + merge | `bicep lint`, **Checkov (ARM)**, what-if review, env approval |
 | P3 | **App build → release** | `app-build-release.yml` / `app-pipeline.yml` | PR + tag | see §4 |
 | P4 | **Nightly security** | (inside P1/P3 schedules) | nightly | rescan images for new CVEs, weekly full DAST, SonarQube nightly |
+| P5 | **Non-prod weekend schedule** | `nonprod-schedule.yml` | Fri 12:00 UTC / Mon 00:00 UTC + manual | stop → `az aks stop` + `az vmss deallocate` (dev, uat); start reverses — docs/08 §3 |
 | P5 | **Break-glass** | manual runbook | incident | audited, time-boxed, auto-reverts |
 
 ## 4. App pipeline (P3) — stage by stage

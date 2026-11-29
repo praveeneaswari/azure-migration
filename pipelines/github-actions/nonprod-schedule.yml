@@ -1,0 +1,83 @@
+# ---------------------------------------------------------------------------
+# nonprod-schedule.yml — P5 (docs/04 §3, docs/08 §3)
+# Weekend cost control: STOP non-prod compute Friday evening, START it again
+# Monday morning. Runs the same script you can run by hand:
+#   automation/nonprod-start-stop.ps1 -Action Stop|Start
+#
+# Schedule is UTC (GitHub constraint):
+#   Fri 12:00 UTC = Fri 20:00 SGT  -> Stop   (dev, uat)
+#   Mon 00:00 UTC = Mon 08:00 SGT  -> Start  (dev, uat)
+# prod is rejected by the script — it goes through P1 approvals only.
+# ---------------------------------------------------------------------------
+
+name: 'P5 — Non-prod weekend schedule'
+
+on:
+  schedule:
+    - cron: '0 12 * * 5' # Friday 12:00 UTC
+    - cron: '0 0 * * 1'  # Monday 00:00 UTC
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Stop or start non-prod compute'
+        type: choice
+        options: [stop, start]
+        default: stop
+      environments:
+        description: 'Comma-separated environments (never prod)'
+        default: 'dev,uat'
+
+permissions:
+  id-token: write # OIDC federated credential — no stored secrets
+  contents: read
+
+# Never let a stop and a start race each other
+concurrency:
+  group: nonprod-start-stop
+  cancel-in-progress: false
+
+env:
+  ENVS: ${{ github.event.inputs.environments || 'dev,uat' }}
+
+jobs:
+  stop-nonprod:
+    name: 'stop dev+uat (weekend)'
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '0 12 * * 5') ||
+      (github.event_name == 'workflow_dispatch' && inputs.action == 'stop')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: deallocate non-prod compute
+        shell: pwsh
+        run: |
+          $envs = ($env:ENVS) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          ./automation/nonprod-start-stop.ps1 -Action Stop -Environments $envs
+
+  start-nonprod:
+    name: 'start dev+uat (monday)'
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '0 0 * * 1') ||
+      (github.event_name == 'workflow_dispatch' && inputs.action == 'start')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: start non-prod compute
+        shell: pwsh
+        run: |
+          $envs = ($env:ENVS) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          ./automation/nonprod-start-stop.ps1 -Action Start -Environments $envs
