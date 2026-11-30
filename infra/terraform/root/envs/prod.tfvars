@@ -36,6 +36,10 @@ vpn_gw_sku        = "VpnGw2" # active-active in prod
 connectivity_mode = "vpn"    # flips to "expressroute" when circuit lands
 onprem_asn        = 65001
 
+# API Management (docs/10): Standard tier — 99.9% SLA, exclusive static
+# egress IPs (auto-wired into the App Service allow list)
+apim_sku = "Standard"
+
 vm_sku          = "Standard_D8s_v5"
 aks_node_count  = 3
 aks_vm_size     = "Standard_D4s_v5"

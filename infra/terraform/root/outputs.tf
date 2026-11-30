@@ -50,3 +50,15 @@ output "appsvc_default_hostname" {
 output "vmss_name" {
   value = try(module.vmss[0].vmss_name, null)
 }
+
+output "apim_gateway_url" {
+  value = try(module.apim[0].gateway_url, null)
+}
+
+output "apim_api_url" {
+  value = try(module.apim[0].api_url, "")
+}
+
+output "apim_portal_url" {
+  value = try(module.apim[0].portal_url, null)
+}

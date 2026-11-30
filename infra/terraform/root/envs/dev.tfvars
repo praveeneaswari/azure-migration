@@ -28,6 +28,10 @@ subnets = {
 deploy_firewall     = false
 deploy_connectivity = false
 
+# API Management ON (docs/10): Consumption tier bills per call only — $0
+# idle, so it never trips the cost audit.
+deploy_apim = true
+
 # Decision deferred — all four built (docs/03). VMSS off in dev by default
 # (enable to demo the rehost path; docs/08 §2).
 compute_options = {

@@ -23,6 +23,12 @@ variable "deploy_connectivity" {
   default     = true
 }
 
+variable "deploy_apim" {
+  description = "Deploy API Management (the AWS API Gateway equivalent — docs/10). Default ON: the Consumption SKU bills per call only, so idle cost is $0."
+  type        = bool
+  default     = true
+}
+
 variable "location" {
   description = "Primary Azure region (primary region for all envs; DR uses paired region)."
   type        = string
@@ -147,6 +153,22 @@ variable "aks_vm_size" {
 variable "appsvc_plan_sku" {
   type    = string
   default = "P1v3"
+}
+
+variable "apim_sku" {
+  description = "API Management tier (docs/10 §4): Consumption (default, $0 idle) | Developer | Basic | Standard (prod) | Premium."
+  type        = string
+  default     = "Consumption"
+  validation {
+    condition     = contains(["Consumption", "Developer", "Basic", "Standard", "Premium"], var.apim_sku)
+    error_message = "apim_sku must be Consumption, Developer, Basic, Standard or Premium."
+  }
+}
+
+variable "apim_capacity" {
+  description = "APIM units (ignored for Consumption). Prod runs 1 unit by default."
+  type        = number
+  default     = 1
 }
 
 # --- Connectivity mode ---------------------------------------------------

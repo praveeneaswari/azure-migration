@@ -23,6 +23,7 @@ stage** (SonarQube, SAST, SCA, container scanning, image signing, DAST, WAF, Def
 | 7 | [docs/07-Management-Deck.md](docs/07-Management-Deck.md) | Management | Slide-by-slide presentation outline with talking points |
 | 8 | [docs/08-Cost-Governance.md](docs/08-Cost-Governance.md) | Management + platform | **Cost audit of this package**: trims applied (−87% non-prod run-rate), weekend start/stop design, standing cost controls |
 | 9 | [docs/09-Agent-Rollout.md](docs/09-Agent-Rollout.md) | Platform + management | **Autonomous rollout** — can an AI agent deploy this from git with no manual fiddling? Verdict, runbook, safety rails |
+| 10 | [docs/10-LLD-API-Management.md](docs/10-LLD-API-Management.md) | Engineers | **API gateway (AWS API Gateway parity)** — APIM feature mapping, tiers/cost, policy, backend allow-path, smoke test |
 
 ## Code
 

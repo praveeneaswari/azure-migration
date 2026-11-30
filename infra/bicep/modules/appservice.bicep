@@ -14,6 +14,34 @@ param planSku string = 'P1v3'
 param acrId string
 param logAnalyticsId string
 
+@description('APIM egress IPs to allow alongside the App Gateway subnet (docs/10 §4). Empty for Consumption tier (shared egress).')
+param apimPublicIps array = []
+
+// Access restrictions: App Gateway subnet first, then one rule per APIM
+// egress IP (priorities 110+, docs/10 §4). For-expressions must be declared
+// as variables here — they can't appear inline inside concat().
+var baseIpRestrictions = [
+  {
+    name: 'allow-appgw'
+    priority: 100
+    action: 'Allow'
+    tag: 'ServiceTag'
+    ipAddress: 'AppService'
+    vnetSubnetResourceId: allowedAccessSubnetId
+    description: 'Only App Gateway subnet reaches the app directly'
+  }
+]
+var apimIpRestrictions = [
+  for (ip, i) in apimPublicIps: {
+    name: 'allow-apim-${i}'
+    priority: 110 + i
+    action: 'Allow'
+    tag: 'IpAddress'
+    ipAddress: ip
+    description: 'API Management egress (docs/10)'
+  }
+]
+
 var alwaysOn = planSku != 'B1v3'
 var zoneBalanced = contains(['P1v3', 'P2v3', 'P3v3', 'P1v2', 'P2v2'], planSku)
 var skuTierMap = {
@@ -82,17 +110,7 @@ resource web 'Microsoft.Web/sites@2023-12-01' = {
       vnetRouteAllEnabled: true
       linuxFxVersion: 'DOCKER|${acrRef.properties.loginServer}/sample/app:latest'
       ipSecurityRestrictionsDefaultAction: 'Deny'
-      ipSecurityRestrictions: [
-        {
-          name: 'allow-appgw'
-          priority: 100
-          action: 'Allow'
-          tag: 'ServiceTag'
-          ipAddress: 'AppService'
-          vnetSubnetResourceId: allowedAccessSubnetId
-          description: 'Only App Gateway subnet reaches the app directly'
-        }
-      ]
+      ipSecurityRestrictions: concat(baseIpRestrictions, apimIpRestrictions)
       appSettings: [
         { name: 'DOCKER_ENABLE_CI', value: 'true' }
       ]

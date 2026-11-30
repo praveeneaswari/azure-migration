@@ -38,6 +38,10 @@ param aksNodeCount = 3
 param aksVmSize = 'Standard_D4s_v5'
 param appsvcPlanSku = 'P1v3'
 
+// API Management (docs/10): Standard tier — 99.9% SLA, exclusive static
+// egress IPs (auto-wired into the App Service allow list)
+param apimSku = 'Standard'
+
 param tags = {
   workload: 'landing-zone'
   costcenter: 'platform-prod'

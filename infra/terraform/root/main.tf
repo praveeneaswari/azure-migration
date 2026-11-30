@@ -10,6 +10,12 @@ locals {
     environment = var.environment
     region      = var.location
   })
+
+  # App Service name is deterministic (app-<prefix>-web), so the APIM backend
+  # URL can come from naming alone — that keeps apim -> appservice a one-way
+  # dependency (appservice still consumes apim's egress IPs for its allow rule).
+  appsvc_hostname  = "app-${local.name_prefix}-web.azurewebsites.net"
+  apim_backend_url = var.compute_options.appservice ? "https://${local.appsvc_hostname}" : ""
 }
 
 data "azurerm_client_config" "current" {}
@@ -178,6 +184,10 @@ module "appservice" {
   acr_id                   = module.security.acr_id
   key_vault_id             = module.security.key_vault_id
   log_analytics_id         = module.monitoring.log_analytics_workspace_id
+
+  # APIM egress IPs get an explicit allow rule next to the App Gateway subnet
+  # rule — the gateway path must not fight the Deny default (docs/10 §4).
+  apim_public_ips = try(module.apim[0].public_ip_addresses, [])
 }
 
 module "vmss" {
@@ -194,4 +204,26 @@ module "vmss" {
   vm_sku           = var.vm_sku
   key_vault_id     = module.security.key_vault_id
   log_analytics_id = module.monitoring.log_analytics_workspace_id
+}
+
+# --- 8. API gateway (docs/10) — APIM fronts the sample app -------------------
+# Dependency direction: appservice <- apim (egress allow) is safe because the
+# APIM backend URL is derived from naming, not from appservice outputs.
+
+module "apim" {
+  count  = var.deploy_apim ? 1 : 0
+  source = "../modules/apim"
+
+  name_prefix = local.name_prefix
+  location    = var.location
+  rg_name     = azurerm_resource_group.spoke.name
+  tags        = local.base_tags
+
+  sku      = var.apim_sku
+  capacity = var.apim_capacity
+
+  backend_url = local.apim_backend_url
+
+  app_insights_instrumentation_key = module.monitoring.app_insights_instrumentation_key
+  log_analytics_id                 = module.monitoring.log_analytics_workspace_id
 }

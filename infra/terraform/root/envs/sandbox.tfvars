@@ -47,6 +47,10 @@ compute_options = {
 deploy_firewall     = false
 deploy_connectivity = false
 
+# API Management ON (docs/10): Consumption tier = $0 idle (pay per call) —
+# the gateway demo costs nothing while it waits for traffic.
+deploy_apim = true
+
 firewall_sku      = "Standard"
 vpn_gw_sku        = "VpnGw1"
 connectivity_mode = "vpn"

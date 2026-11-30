@@ -37,6 +37,9 @@ param deployVmss = false
 param deployFirewall = false
 param deployConnectivity = false
 
+// API Management ON (docs/10): Consumption tier = $0 idle (per-call billing)
+param deployApim = true
+
 param firewallSku = 'Standard'
 param vpnGwSku = 'VpnGw1'
 param connectivityMode = 'vpn'

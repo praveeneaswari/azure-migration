@@ -44,6 +44,7 @@ removing anything from the design: every piece stays one IaC flag away.
 | prod everything | prod runs 24×7 by definition |
 | Log Analytics / App Insights | within the free 5 GB/mo at this scale |
 | ACA in all envs | scales to zero — costs ~$1–3/mo only |
+| APIM (added post-audit) | **Consumption tier = $0 idle** (per-call billing) in dev/uat/sandbox; prod runs Standard deliberately (SLA + static egress IPs) — see docs/10 §4 |
 
 **How to enable a piece briefly (dev/uat):** flip the flag in **both**
 `envs/<env>.tfvars` and `envs/<env>.bicepparam` (keep the two IaC tracks in

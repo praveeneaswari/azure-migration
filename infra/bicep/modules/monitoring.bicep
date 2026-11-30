@@ -147,4 +147,5 @@ output logAnalyticsId string = law.id
 output logAnalyticsName string = law.name
 output appInsightsId string = appi.id
 output appInsightsConnectionString string = appi.properties.ConnectionString
+output appInsightsInstrumentationKey string = appi.properties.InstrumentationKey
 output actionGroupId string = ag.id

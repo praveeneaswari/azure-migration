@@ -28,6 +28,9 @@ subnets = {
 deploy_firewall     = false
 deploy_connectivity = false
 
+# API Management ON (docs/10): Consumption tier = $0 idle, per-call billing.
+deploy_apim = true
+
 compute_options = {
   aks           = true
   containerapps = true

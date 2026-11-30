@@ -42,6 +42,7 @@ az account set --subscription <your-subscription-id>
 | App Service **B1v3** | **~$13** | compute option C demo |
 | ACR Standard | **~$5** | image registry |
 | App Insights, alerts | **free tier** | monitoring |
+| API Management (Consumption) | **~$0 idle** | API gateway demo (docs/10) — per-call billing only |
 
 > dev/uat run the same cost discipline on a schedule: P5 stops their AKS/VMSS
 > every Friday 20:00 SGT and starts it Monday 08:00 SGT — full audit and

@@ -48,6 +48,14 @@ param deployVmss bool = true
 param deployFirewall bool = true
 param deployConnectivity bool = true
 
+// API Management — the AWS API Gateway equivalent (docs/10).
+// ON by default: Consumption bills per call only, idle cost is $0; prod
+// overrides apimSku = 'Standard' (SLA + exclusive static egress IPs).
+param deployApim bool = true
+@allowed(['Consumption', 'Developer', 'Basic', 'Standard', 'Premium'])
+param apimSku string = 'Consumption'
+param apimCapacity int = 1
+
 // SKUs / sizing
 @allowed(['Standard', 'Premium'])
 param firewallSku string = 'Standard'
@@ -299,6 +307,26 @@ module containerApps 'modules/containerapps.bicep' = if (deployContainerApps) {
   }
 }
 
+// --- API gateway (docs/10) — APIM fronts the sample app ------------------------
+// Declared before appService: appService consumes apim's egress IPs for its
+// allow rule. The backend URL comes from naming (app-<prefix>-web), so the
+// dependency stays one-way.
+
+module apim 'modules/apim.bicep' = if (deployApim) {
+  name: 'apim-${namePrefix}'
+  scope: spokeRg
+  params: {
+    namePrefix: namePrefix
+    location: location
+    tags: envTags
+    sku: apimSku
+    capacity: apimCapacity
+    backendUrl: deployAppService ? 'https://app-${namePrefix}-web.azurewebsites.net' : ''
+    appInsightsInstrumentationKey: monitoring.outputs.appInsightsInstrumentationKey
+    logAnalyticsId: monitoring.outputs.logAnalyticsId
+  }
+}
+
 module appService 'modules/appservice.bicep' = if (deployAppService) {
   name: 'appsvc-${namePrefix}'
   scope: spokeRg
@@ -311,6 +339,9 @@ module appService 'modules/appservice.bicep' = if (deployAppService) {
     planSku: appsvcPlanSku
     acrId: security.outputs.acrId
     logAnalyticsId: monitoring.outputs.logAnalyticsId
+    // APIM egress IPs get an explicit allow rule next to the App Gateway
+    // subnet rule — the gateway path must not fight the Deny default (docs/10 §4).
+    apimPublicIps: apim.?outputs.publicIps ?? []
   }
 }
 
@@ -357,3 +388,6 @@ output firewallPrivateIp string = firewall.?outputs.privateIp ?? ''
 output keyVaultUri string = security.outputs.keyVaultUri
 output acrLoginServer string = security.outputs.acrLoginServer
 output logAnalyticsId string = monitoring.outputs.logAnalyticsId
+output apimGatewayUrl string = apim.?outputs.gatewayUrl ?? ''
+output apimApiUrl string = apim.?outputs.apiUrl ?? ''
+output apimPortalUrl string = apim.?outputs.portalUrl ?? ''

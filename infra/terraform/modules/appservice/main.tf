@@ -20,6 +20,12 @@ variable "acr_id" { type = string }
 variable "key_vault_id" { type = string }
 variable "log_analytics_id" { type = string }
 
+variable "apim_public_ips" {
+  type        = list(string)
+  default     = []
+  description = "APIM egress IPs to allow alongside the App Gateway subnet (docs/10 §4). Empty for Consumption tier (shared egress)."
+}
+
 data "azurerm_client_config" "current" {}
 
 # --- App Service plan (Linux, zone-redundant on prod SKUs) ----------------
@@ -96,6 +102,20 @@ resource "azurerm_linux_web_app" "main" {
       virtual_network_subnet_id = var.allowed_access_subnet_id
     }
 
+    # APIM -> this app: exact egress IPs (Developer/Basic/Standard/Premium
+    # publish exclusive statics). One rule per IP, priorities 110+ (docs/10).
+    # Also on the staging slot so a swap can't lose the gateway's access.
+    dynamic "ip_restriction" {
+      for_each = var.apim_public_ips
+      content {
+        name        = "allow-apim-${ip_restriction.key}"
+        priority    = 110 + ip_restriction.key
+        action      = "Allow"
+        ip_address  = ip_restriction.value
+        description = "API Management egress (docs/10)"
+      }
+    }
+
     application_stack {
       docker_image_name   = "sample/app" # replaced by pipeline
       docker_registry_url = "https://${data.azurerm_container_registry.acr.login_server}"
@@ -148,6 +168,18 @@ resource "azurerm_linux_web_app_slot" "staging" {
       priority                  = 100
       action                    = "Allow"
       virtual_network_subnet_id = var.allowed_access_subnet_id
+    }
+
+    # keep slot config identical to prod (swap swaps restrictions too)
+    dynamic "ip_restriction" {
+      for_each = var.apim_public_ips
+      content {
+        name        = "allow-apim-${ip_restriction.key}"
+        priority    = 110 + ip_restriction.key
+        action      = "Allow"
+        ip_address  = ip_restriction.value
+        description = "API Management egress (docs/10)"
+      }
     }
 
     application_stack {

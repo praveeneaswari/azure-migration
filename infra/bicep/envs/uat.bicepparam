@@ -29,6 +29,9 @@ param subnets = {
 param deployFirewall = false
 param deployConnectivity = false
 
+// API Management ON (docs/10): Consumption tier = $0 idle (per-call billing)
+param deployApim = true
+
 param deployAks = true
 param deployContainerApps = true
 param deployAppService = true
