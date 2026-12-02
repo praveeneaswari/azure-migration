@@ -179,3 +179,6 @@ behind CloudFront/WAF.
 4. Enable `validate-jwt` when the Entra app registration exists.
 5. When the app is public/locked down differently, revisit §4's backend
    allow-path table.
+6. **Rollback:** APIM config is 100% IaC — a bad policy/API change reverts by
+   re-applying the previous git SHA through P1/P2; ad-hoc portal edits revert
+   via API → Revisions → *Revert to this revision* (docs/04 §8.3).

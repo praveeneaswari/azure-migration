@@ -156,6 +156,8 @@ jobs:
           IMG="$ACR_NAME.azurecr.io/${{ github.repository }}:${{ github.sha }}"
           case "$TARGET" in
             aks)
+              az aks get-credentials --resource-group rg-nw-dev-spoke \
+                --name aks-nw-dev --overwrite-existing
               # Kyverno admission verifies cosign signature, denies :latest,
               # requires limits/labels (docs/05 §1) — pod is rejected if unsigned
               sed -e "s|IMAGE_PLACEHOLDER|$IMG|" \
@@ -170,11 +172,16 @@ jobs:
                 --image "$IMG"
               ;;
             appservice)
+              # staging slot first, then swap — never build into the live slot,
+              # so rollback is always one swap back (docs/04 §8)
               az webapp config container set \
                 --name app-nw-dev-web \
                 --resource-group rg-nw-dev-spoke \
+                --slot staging \
                 --docker-custom-image "$IMG" \
                 --docker-registry-server-url "https://$ACR_NAME.azurecr.io"
+              az webapp deployment slot swap \
+                --name app-nw-dev-web --resource-group rg-nw-dev-spoke --slot staging
               ;;
             vmss)
               az vmss update-instances \
@@ -237,7 +244,43 @@ jobs:
         run: |
           set -euo pipefail
           IMG="$ACR_NAME.azurecr.io/${{ github.repository }}:${{ github.sha }}"
-          echo "Deploying $TARGET to uat: $IMG (same case switch, uat names)"
+          RG="rg-nw-uat-spoke"
+          case "$TARGET" in
+            aks)
+              az aks get-credentials --resource-group "$RG" --name aks-nw-uat --overwrite-existing
+              sed -e "s|IMAGE_PLACEHOLDER|$IMG|" \
+                  -e "s|TAG_PLACEHOLDER|${{ github.sha }}|" \
+                  sample-app/k8s/app.yaml | kubectl apply -f -
+              kubectl rollout status deploy/sample-app -n app --timeout=300s
+              ;;
+            aca)
+              az containerapp update --name ca-nw-uat-app --resource-group "$RG" --image "$IMG"
+              ;;
+            appservice)
+              # staging slot → swap (same pattern as dev/prod — docs/04 §8)
+              az webapp config container set \
+                --name app-nw-uat-web --resource-group "$RG" --slot staging \
+                --docker-custom-image "$IMG" \
+                --docker-registry-server-url "https://$ACR_NAME.azurecr.io"
+              az webapp deployment slot swap --name app-nw-uat-web --resource-group "$RG" --slot staging
+              ;;
+            vmss)
+              az vmss update-instances --resource-group "$RG" --name vmss-nw-uat-app --instance-ids "*"
+              ;;
+          esac
+
+      # uat health gate: a failing run stops promotion (docs/04 §4). No
+      # auto-rollback here — uat has no approvers waiting on it and the next
+      # merge overwrites; prod is the gated plane with auto-rollback below.
+      - name: uat health gate (fail = nothing promoted)
+        run: |
+          set -euo pipefail
+          case "${{ vars.COMPUTE_TARGET || 'aca' }}" in
+            appservice) SMOKE_URL="https://app-nw-uat-web.azurewebsites.net" ;;
+            vmss)       SMOKE_URL="http://ilb-nw-uat-app:8080" ;;
+            *)          SMOKE_URL="http://uat.smoke.placeholder" ;; # internal LB — probe via App GW/jumpbox
+          esac
+          curl -fsS --retry 5 --retry-delay 10 "$SMOKE_URL/healthz"
 
   # ======================================================= APPROVAL → PROD
   deploy-prod:
@@ -257,10 +300,118 @@ jobs:
           TARGET: ${{ vars.COMPUTE_TARGET || 'aca' }}
         run: |
           set -euo pipefail
-          # 1. capture current revision (rollback target)
-          # 2. deploy new revision/digest
-          # 3. health window: failing → auto-rollback (docs/04 §8)
-          echo "prod deploy for $TARGET with automatic rollback on health failure"
+          IMG="$ACR_NAME.azurecr.io/${{ github.repository }}:${{ github.sha }}"
+          RG="rg-nw-prod-spoke"
+          DEPLOYED=0
+
+          # ---- 1. capture the rollback target (docs/04 §8) ----------------
+          case "$TARGET" in
+            aks)
+              az aks get-credentials --resource-group "$RG" --name aks-nw-prod --overwrite-existing
+              PREV=$(kubectl get deploy sample-app -n app \
+                -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+              HEALTH_URL="https://prod.smoke.placeholder/healthz" # internal — probe via App GW/jumpbox
+              ;;
+            aca)
+              # newest active revision = the one currently serving traffic
+              # (we pin latest=100 after every successful deploy)
+              PREV=$(az containerapp revision list --name ca-nw-prod-app --resource-group "$RG" \
+                --query "sort_by([?properties.active], &properties.createdTime)[-1].name" \
+                -o tsv 2>/dev/null || true)
+              HEALTH_URL="https://prod.smoke.placeholder/healthz" # ACA env is internal
+              ;;
+            appservice)
+              PREV="staging-swap"   # rollback = swap back (swap is symmetric)
+              HEALTH_URL="https://app-nw-prod-web.azurewebsites.net/healthz"
+              ;;
+            vmss)
+              PREV_VER=$(az vmss show --resource-group "$RG" --name vmss-nw-prod-app \
+                --query virtualMachineProfile.storageProfile.imageReference.version \
+                -o tsv 2>/dev/null || true)
+              HEALTH_URL="http://ilb-nw-prod-app:8080/healthz"
+              ;;
+          esac
+
+          # ---- 2. deploy the new release ---------------------------------
+          case "$TARGET" in
+            aks)
+              # Kyverno admission verifies cosign signature (docs/05 §1)
+              sed -e "s|IMAGE_PLACEHOLDER|$IMG|" \
+                  -e "s|TAG_PLACEHOLDER|${{ github.sha }}|" \
+                  sample-app/k8s/app.yaml | kubectl apply -f -
+              kubectl rollout status deploy/sample-app -n app --timeout=300s
+              ;;
+            aca)
+              # Multi-revision mode (infra modules) → update creates a new revision
+              az containerapp update --name ca-nw-prod-app --resource-group "$RG" --image "$IMG"
+              NEW=$(az containerapp revision list --name ca-nw-prod-app --resource-group "$RG" \
+                --query "sort_by([?properties.active], &properties.createdTime)[-1].name" -o tsv)
+              # give the new revision all traffic — also clears a pin left by an
+              # earlier rollback so the next deploy isn't shadowed by it
+              az containerapp ingress traffic set --name ca-nw-prod-app --resource-group "$RG" \
+                --revision-weight latest=100
+              ;;
+            appservice)
+              # deploy to staging slot, swap into prod — rollback is swap-back
+              az webapp config container set \
+                --name app-nw-prod-web --resource-group "$RG" --slot staging \
+                --docker-custom-image "$IMG" \
+                --docker-registry-server-url "https://$ACR_NAME.azurecr.io"
+              az webapp deployment slot swap \
+                --name app-nw-prod-web --resource-group "$RG" --slot staging
+              ;;
+            vmss)
+              # rehost: rolling reimage from the baked image in the VMSS model
+              az vmss update-instances --resource-group "$RG" --name vmss-nw-prod-app --instance-ids "*"
+              ;;
+          esac
+          DEPLOYED=1
+
+          # ---- 3. health window: 12 x 10s — failing → auto-rollback -------
+          HEALTH_OK=0
+          for _ in $(seq 1 12); do
+            if curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
+              HEALTH_OK=1; break
+            fi
+            sleep 10
+          done
+
+          if [ "$HEALTH_OK" != "1" ]; then
+            echo "::error::health gate failed for $TARGET — auto-rollback to previous release"
+            if [ "$DEPLOYED" = "1" ]; then
+              case "$TARGET" in
+                aks)
+                  [ -n "${PREV:-}" ] && kubectl rollout undo deploy/sample-app -n app
+                  ;;
+                aca)
+                  if [ -n "${PREV:-}" ]; then
+                    az containerapp revision activate --name ca-nw-prod-app \
+                      --resource-group "$RG" --revision "$PREV"
+                    az containerapp ingress traffic set --name ca-nw-prod-app \
+                      --resource-group "$RG" --revision-weight "$PREV=100"
+                  fi
+                  # park the failed revision so the next capture can't pick it up
+                  [ -n "${NEW:-}" ] && \
+                    az containerapp revision deactivate --name ca-nw-prod-app \
+                      --resource-group "$RG" --revision "$NEW" || true
+                  ;;
+                appservice)
+                  # swap is symmetric: swapping staging/prod again restores the previous release
+                  az webapp deployment slot swap \
+                    --name app-nw-prod-web --resource-group "$RG" --slot staging
+                  ;;
+                vmss)
+                  if [ -n "${PREV_VER:-}" ]; then
+                    az vmss update --resource-group "$RG" --name vmss-nw-prod-app \
+                      --set "virtualMachineProfile.storageProfile.imageReference.version=$PREV_VER"
+                  fi
+                  az vmss reimage --resource-group "$RG" --name vmss-nw-prod-app --instance-ids "*"
+                  ;;
+              esac
+            fi
+            exit 1 # release marked failed — the run log is the audit record
+          fi
+          echo "health gate passed — $TARGET ${{ github.sha }} is live in prod"
 
   # ====================================================== POST-DEPLOY VERIFY
   verify:

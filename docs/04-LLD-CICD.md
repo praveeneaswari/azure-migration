@@ -74,7 +74,7 @@ flowchart LR
 | **Deploy dev** | helm/kustomize or `az containerapp create` per `target` input → smoke tests | smoke fail = fail |
 | **DAST** | **OWASP ZAP baseline** (+ full scan nightly) against dev URL | ZAP FAIL items = fail |
 | **Approval** | Azure DevOps Environment / GitHub Environment | human |
-| **Deploy uat/prod** | same deploy, prod waits for uat health window | health check fail = automatic rollback (previous revision/slot/image) |
+| **Deploy uat/prod** | same deploy; uat runs a **health gate** (fail = run red, nothing promoted), prod adds a health window | prod health check fail = **automatic rollback** (previous revision/slot/image — §8) |
 | **Post-deploy verify** | smoke, synthetic canary, Defender/Policy compliance check, notify | — |
 
 `target` input (`aks` | `aca` | `appservice` | `vmss`) selects the deploy steps — the same
@@ -117,16 +117,77 @@ least-privilege (separate identities per pipeline); gitleaks runs pre-commit **a
 
 ## 8. Rollback
 
+There are three rollback planes: **app release** (automatic, in-pipeline),
+**platform/IaC** (re-apply previous SHA), and **cutover data** (docs/06 §4).
+Every prod deploy leaves an immutable trail: git SHA → image digest → pipeline run →
+approval record — the run log doubles as the audit evidence.
+
+### 8.1 App release — automatic in P3
+
+The prod stage of `app-pipeline.yml` / `app-build-release.yml` runs
+**capture → deploy → health window (12 × 10 s `/healthz`) → auto-rollback**, per `target`:
+
+| target | rollback target (captured first) | deploy | auto-rollback on health-gate fail |
+|---|---|---|---|
+| `aks` | current pod image | manifest apply + `rollout status` | `kubectl rollout undo deploy/sample-app` |
+| `aca` | newest **active** revision | `az containerapp update` (Multi-rev mode → new revision) + pin `latest=100` | activate previous revision, pin `PREV=100`, deactivate the failed revision |
+| `appservice` | staging-slot swap pair | container config on **staging slot** → `slot swap` | swap back (swap is symmetric) |
+| `vmss` | `imageReference.version` | `update-instances` (reimage from model) | restore previous image version + `az vmss reimage` |
+
+Rules the implementation follows:
+
+- **Never build into the live slot** — App Service always deploys staging → swap,
+  so "slot swap back" (below) is always possible, in every environment.
+- Deploy command itself failing → step exits red, **no rollback needed** (nothing
+  changed). Health gate failing after a successful deploy → rollback runs, then the
+  step exits red: a failed release with a recorded rollback is the audit trail.
+- **uat** runs the same deploy + health check but *fails the run* instead of
+  rolling back (nothing is promoted, no approvers waiting); **dev** is free-fire.
+  Prod is the only plane with auto-rollback — the one with approvals on it.
+
+Manual rollback (outside a pipeline, e.g. drift found after a green run):
+
+```bash
+aks:        kubectl rollout undo deploy/sample-app -n app
+aca:        az containerapp revision activate -g <rg> -n ca-<env>-app --revision <prev>
+            az containerapp ingress traffic set -g <rg> -n ca-<env>-app --revision-weight <prev>=100
+appservice: az webapp deployment slot swap -g <rg> -n app-<env>-web --slot staging   # again
+vmss:       az vmss update -g <rg> -n vmss-<env>-app --set virtualMachineProfile.storageProfile.imageReference.version=<prev>
+            az vmss reimage -g <rg> -n vmss-<env>-app --instance-ids "*"
+```
+
+### 8.2 Platform / IaC (P1/P2) — re-apply the previous git SHA
+
+Terraform/Bicep state holds the *current* world, so applying an older SHA makes the
+plan compute the reverse diff — rollback is an ordinary reviewed change:
+
+- **GitHub:** Actions → P1 → *Run workflow* → *Use workflow from* = previous tag/SHA
+  (then the same plan review + env approval as any apply).
+- **Azure DevOps:** queue `terraform-infra.yml` / `bicep-infra.yml` with
+  *Specific commit*; the reviewed plan artifact from the original run is retained
+  for diff comparison.
+- Never edit state by hand; never `terraform destroy` to "roll back".
+
+### 8.3 APIM config (docs/10)
+
+Policies, APIs and named values are 100% IaC → same previous-SHA re-apply via P1/P2.
+Ad-hoc portal edits (break-glass) are reverted with the portal's
+**API → Revisions → Revert to this revision**, or simply re-apply the last SHA.
+
+### 8.4 Data / cutover
+
+Backup restore, reverse replication or DNS/LB switch back to on-prem per
+[06-Migration-Runbook.md §4](06-Migration-Runbook.md) — triggers and the
+no-debate declaration rule are pre-agreed and rehearsed before every wave.
+
 | Option | Mechanism | RTO |
 |---|---|---|
-| Containers (AKS/ACA) | redeploy previous digest / ACA previous revision | minutes |
-| App Service | slot swap back | minutes |
-| VMSS | previous image version + instance reimage | 10–20 min |
-| Infrastructure | `terraform apply` of previous git tag (state keeps history) | 15–60 min |
-| Data | backup restore per runbook (doc 06) | per RPO |
-
-Every prod deploy leaves an immutable trail: git SHA → image digest → pipeline run → approval
-record — this is the audit evidence for compliance.
+| Containers (AKS/ACA) | previous digest / ACA previous revision (§8.1) | minutes |
+| App Service | slot swap back (§8.1) | minutes |
+| VMSS | previous image version + instance reimage (§8.1) | 10–20 min |
+| Infrastructure | apply previous git SHA (§8.2) | 15–60 min |
+| APIM config | apply previous SHA / revision revert (§8.3) | minutes |
+| Data | backup restore per runbook (§8.4, doc 06) | per RPO |
 
 ## 9. Local developer loop (shift-left)
 
