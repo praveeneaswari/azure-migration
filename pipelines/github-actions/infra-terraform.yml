@@ -66,6 +66,9 @@ jobs:
           tflint_args: --recursive
 
       # IaC SAST — any HIGH blocks the PR (docs/05 §1)
+      # config_file added so security/checkov.yaml applies here too — without
+      # it the CKV_AZURE_35 waiver applied only on the AzDO pipeline, so the
+      # same commit could pass one platform and fail the other.
       - name: Checkov
         uses: bridgecrewio/checkov-action@v12
         with:
@@ -73,6 +76,7 @@ jobs:
           framework: terraform
           soft_fail: false
           output_format: cli
+          config_file: security/checkov.yaml
 
       - name: Trivy config
         uses: aquasecurity/trivy-action@0.28.0
@@ -110,47 +114,82 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: detect target env from changed files
+      - name: detect target envs from changed files
         id: env
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "env=${{ inputs.environment }}" >> "$GITHUB_OUTPUT"
+            echo "envs=${{ inputs.environment }}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           CHANGED=$(git diff --name-only origin/${{ github.base_ref || 'main' }} HEAD -- 'infra/terraform/root/envs/' || true)
-          ENV=$(echo "$CHANGED" | grep -oE '(dev|uat|prod)\.tfvars' | head -1 | sed 's/.tfvars//')
-          echo "env=${ENV:-dev}" >> "$GITHUB_OUTPUT"
+          ENVS=$(echo "$CHANGED" | grep -oE '(dev|uat|prod|sandbox)\.tfvars' | sed 's/.tfvars//' | sort -u)
+          # nothing env-specific changed -> plan dev as the canary
+          echo "envs=${ENVS:-dev}" >> "$GITHUB_OUTPUT"
+          echo "changed envs: ${ENVS:-dev}"
 
+      # Plan EVERY changed env — apply-dev/uat/prod each consume their own plan.
       - name: terraform plan
         working-directory: ${{ env.TF_DIR }}
         run: |
-          terraform init -input=false
-          terraform plan \
-            -var-file=envs/${{ steps.env.outputs.env }}.tfvars \
-            -out=tfplan \
-            -input=false
-          terraform show -json tfplan > plan.json
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/plans"
+          for ENV in ${{ steps.env.outputs.envs }}; do
+            echo "=== planning $ENV ==="
+            terraform init -input=false \
+              -backend-config="resource_group_name=rg-tfstate-$ENV" \
+              -backend-config="storage_account_name=sttfstate$(echo $ENV | tr -d '-')" \
+              -backend-config="container_name=tfstate" \
+              -backend-config="key=$ENV/landing-zone.tfstate"
+            terraform plan \
+              -var-file=envs/$ENV.tfvars \
+              -out=tfplan-$ENV \
+              -input=false
+            terraform show -json tfplan-$ENV > plan-$ENV.json
+            cp tfplan-$ENV plan-$ENV.json "$GITHUB_WORKSPACE/plans/"
+          done
+          ls -la "$GITHUB_WORKSPACE/plans"
+
+      # Hand the EXACT plans to the apply jobs. Previously apply re-planned
+      # from scratch with -auto-approve, so the OPA gate and the prod
+      # "2 approvals" reviewed a plan nobody ever applied.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tfplans
+          path: ${{ github.workspace }}/plans/
+          if-no-files-found: error
 
       # OPA/Conftest — fail-closed plan policy (docs/05 §1)
       - name: OPA plan policy
         uses: open-policy-agent/conftest-action@v1
         with:
           policy: security/conftest/policy.rego
-          files: ${{ env.TF_DIR }}/plan.json
+          files: ${{ github.workspace }}/plans/
 
       - name: PR comment with plan
         if: github.event_name == 'pull_request'
         uses: actions/github-script@v7
         with:
           script: |
-            const { execSync } = require('child_process');
-            const plan = execSync(`terraform -chdir=${{ env.TF_DIR }} show -json tfplan`).toString();
+            const fs = require('fs');
+            const path = require('path');
+            const dir = path.join('${{ github.workspace }}', 'plans');
+            const files = fs.existsSync(dir)
+              ? fs.readdirSync(dir).filter(f => f.endsWith('.json'))
+              : [];
+            let body = '### terraform plan\n';
+            if (!files.length) {
+              body += '_no plan produced_';
+            }
+            for (const f of files) {
+              const plan = fs.readFileSync(path.join(dir, f), 'utf8');
+              body += '\n#### ' + f + '\n```json\n' + plan.slice(0, 30000) + '\n```\n';
+            }
             github.rest.pulls.createReviewComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: context.issue.number,
               path: 'infra/terraform/root/main.tf',
-              body: '### terraform plan\n```json\n' + plan.slice(0, 60000) + '\n```',
+              body: body.slice(0, 60000),
               commit_id: context.payload.pull_request.head.sha
             });
 
@@ -173,11 +212,25 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplans
+          path: ${{ env.TF_DIR }}
       - name: apply dev
         working-directory: ${{ env.TF_DIR }}
         run: |
-          terraform init -input=false
-          terraform apply -auto-approve -var-file=envs/dev.tfvars
+          set -euo pipefail
+          if [ ! -f tfplan-dev ]; then
+            echo "no plan for dev — nothing changed, skipping"
+            exit 0
+          fi
+          terraform init -input=false \
+            -backend-config="resource_group_name=rg-tfstate-dev" \
+            -backend-config="storage_account_name=sttfstatedev" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=dev/landing-zone.tfstate"
+          # apply the plan produced + policy-gated in the plan job
+          terraform apply -input=false tfplan-dev
 
   apply-uat:
     name: 'apply → uat'
@@ -200,11 +253,24 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplans
+          path: ${{ env.TF_DIR }}
       - name: apply uat
         working-directory: ${{ env.TF_DIR }}
         run: |
-          terraform init -input=false
-          terraform apply -auto-approve -var-file=envs/uat.tfvars
+          set -euo pipefail
+          if [ ! -f tfplan-uat ]; then
+            echo "no plan for uat — nothing changed, skipping"
+            exit 0
+          fi
+          terraform init -input=false \
+            -backend-config="resource_group_name=rg-tfstate-uat" \
+            -backend-config="storage_account_name=sttfstateuat" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=uat/landing-zone.tfstate"
+          terraform apply -input=false tfplan-uat
 
   apply-prod:
     name: 'apply → prod'
@@ -227,8 +293,21 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplans
+          path: ${{ env.TF_DIR }}
       - name: apply prod
         working-directory: ${{ env.TF_DIR }}
         run: |
-          terraform init -input=false
-          terraform apply -auto-approve -var-file=envs/prod.tfvars
+          set -euo pipefail
+          if [ ! -f tfplan-prod ]; then
+            echo "no plan for prod — nothing changed, skipping"
+            exit 0
+          fi
+          terraform init -input=false \
+            -backend-config="resource_group_name=rg-tfstate-prod" \
+            -backend-config="storage_account_name=sttfstateprod" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=prod/landing-zone.tfstate"
+          terraform apply -input=false tfplan-prod

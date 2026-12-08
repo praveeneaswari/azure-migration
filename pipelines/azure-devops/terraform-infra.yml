@@ -84,7 +84,11 @@ stages:
   - stage: Plan
     displayName: 'terraform plan + OPA policy'
     dependsOn: Validate
-    condition: and(succeeded(), ne(variables['Build.Reason'], 'IndividualCI'))
+    # Runs on BOTH PR and merge. Previously this was gated on
+    # ne(Build.Reason,'IndividualCI'), which skipped Plan on every merge to
+    # main — and because Apply_* stages require succeeded(), the whole apply
+    # chain was skipped too. Merges could never deploy.
+    condition: succeeded()
     jobs:
       - job: plan
         displayName: 'plan for changed environment'
@@ -95,18 +99,34 @@ stages:
               terraform version
             displayName: 'install terraform 1.9'
 
+          - checkout: self
+            fetchDepth: 0   # env detection diffs against origin/<target>; a
+                            # shallow clone leaves it unresolved and the
+                            # `|| true` below silently defaulted to dev
+
           - script: |
               set -euo pipefail
-              CHANGED=$(git diff --name-only origin/$(System.PullRequest.TargetBranchName) HEAD -- 'infra/terraform/root/envs/' || true)
-              ENV=$(echo "$CHANGED" | grep -oE '(dev|uat|prod)\.tfvars' | head -1 | sed 's/.tfvars//')
-              ENV=${ENV:-dev}
-              echo "##vso[task.setvariable variable=targetEnv;isOutput=true]$ENV"
-              echo "Target environment: $ENV"
+              # Plan EVERY changed environment, not just the first one —
+              # Apply_Dev/Uat/Prod each need their own reviewed plan.
+              # On a PR diff against the target branch; on a merge diff
+              # against the previous commit so changed envs are still found.
+              if [ -n "${SYSTEM_PULLREQUEST_TARGETBRANCHNAME:-}" ]; then
+                BASE="origin/${SYSTEM_PULLREQUEST_TARGETBRANCHNAME}"
+              else
+                BASE="origin/main~1"
+              fi
+              CHANGED=$(git diff --name-only "$BASE" HEAD -- 'infra/terraform/root/envs/' || true)
+              ENVS=$(echo "$CHANGED" | grep -oE '(dev|uat|prod|sandbox)\.tfvars' | sed 's/.tfvars//' | sort -u)
+              # No env file changed (e.g. a module edit) -> plan dev as the
+              # canary so the pipeline still has something to gate.
+              ENVS=${ENVS:-dev}
+              echo "Target environment(s): $ENVS"
+              echo "##vso[task.setvariable variable=targetEnvs;isOutput=true]$ENVS"
             name: detectEnv
-            displayName: 'Detect target environment'
+            displayName: 'Detect target environments'
 
           - task: AzureCLI@2
-            displayName: 'terraform plan (OIDC login, no stored secrets)'
+            displayName: 'terraform plan per env (OIDC login, no stored secrets)'
             inputs:
               azureSubscription: '$(azureServiceConnection)'
               scriptType: 'bash'
@@ -114,25 +134,52 @@ stages:
               inlineScript: |
                 set -euo pipefail
                 cd $(tfDir)
-                terraform init -input=false
-                terraform plan \
-                  -var-file=envs/$(detectEnv.targetEnv).tfvars \
-                  -out=$(Pipeline.Workspace)/tfplan-$(detectEnv.targetEnv) \
-                  -input=false
-                terraform show -json $(Pipeline.Workspace)/tfplan-$(detectEnv.targetEnv) > $(Pipeline.Workspace)/plan.json
+                for ENV in $(detectEnv.targetEnvs); do
+                  echo "=== planning $ENV ==="
+                  terraform init -input=false \
+                    -backend-config="resource_group_name=rg-tfstate-${ENV}" \
+                    -backend-config="storage_account_name=sttfstate$(echo ${ENV} | tr -d '-')" \
+                    -backend-config="container_name=tfstate" \
+                    -backend-config="key=${ENV}/landing-zone.tfstate"
+                  terraform plan \
+                    -var-file=envs/${ENV}.tfvars \
+                    -out=$(Pipeline.Workspace)/tfplan-${ENV} \
+                    -input=false
+                  terraform show -json $(Pipeline.Workspace)/tfplan-${ENV} \
+                    > $(Pipeline.Workspace)/plan-${ENV}.json
+                done
 
           # OPA/Conftest policy gate (docs/05 §1 — plan policy: deny public
           # NICs, blob public access, missing tags, disabled logging)
           - script: |
-              curl -sL -o /tmp/conftest https://github.com/open-policy-agent/conftest/releases/download/v0.56.0/conftest_0.56.0_Linux_x86_64.tar.gz
-              tar -xzf /tmp/conftest -C /tmp conftest
-              /tmp/conftest test $(Pipeline.Workspace)/plan.json --policy $(Build.SourcesDirectory)/security/conftest/policy.rego --all-namespaces
+              set -euo pipefail
+              # extract to a distinct path: writing the archive to /tmp/conftest
+              # and then extracting the member named `conftest` to /tmp clobbers
+              # the archive mid-extraction
+              curl -sL -o /tmp/conftest.tgz https://github.com/open-policy-agent/conftest/releases/download/v0.56.0/conftest_0.56.0_Linux_x86_64.tar.gz
+              tar -xzf /tmp/conftest.tgz -C /tmp conftest
+              for f in $(Pipeline.Workspace)/plan-*.json; do
+                echo "=== policy gate: $(basename "$f") ==="
+                /tmp/conftest test "$f" --policy $(Build.SourcesDirectory)/security/conftest/policy.rego --all-namespaces
+              done
             displayName: 'OPA/Conftest plan policy (fail-closed)'
 
-          - publish: $(Pipeline.Workspace)/plan.json
-            artifact: tfplan-$(detectEnv.targetEnv)
+          # Publish one artifact holding every plan: plan-<env> (binary, what
+          # apply runs) and plan-<env>.json (audit / OPA record).
+          - script: |
+              set -euo pipefail
+              mkdir -p $(Pipeline.Workspace)/tfplans
+              cp $(Pipeline.Workspace)/tfplan-* $(Pipeline.Workspace)/tfplans/ 2>/dev/null || true
+              cp $(Pipeline.Workspace)/plan-*.json $(Pipeline.Workspace)/tfplans/ 2>/dev/null || true
+              ls -la $(Pipeline.Workspace)/tfplans/
+            displayName: 'stage plan artifacts'
+          - publish: $(Pipeline.Workspace)/tfplans
+            artifact: tfplans
 
   # --------------------------------------------------------------- apply
+  # Each apply stage downloads the reviewed plan artifact and applies that
+  # exact plan. If this env wasn't planned (no changes), it skips cleanly
+  # instead of re-planning from scratch with -auto-approve.
   - stage: Apply_Dev
     displayName: 'apply → dev'
     dependsOn: Plan
@@ -146,22 +193,33 @@ stages:
             deploy:
               steps:
                 - checkout: self
+                - download: current
+                  artifact: tfplans
                 - script: |
                     curl -sL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip
                     sudo unzip -o /tmp/tf.zip -d /usr/local/bin
+                    terraform version
                   displayName: 'install terraform'
                 - task: AzureCLI@2
-                  displayName: 'download reviewed plan + apply'
+                  displayName: 'apply reviewed plan (dev)'
                   inputs:
                     azureSubscription: '$(azureServiceConnection)'
                     scriptType: 'bash'
                     scriptLocation: 'inlineScript'
                     inlineScript: |
                       set -euo pipefail
+                      PLAN="$(Pipeline.Workspace)/tfplans/tfplan-dev"
+                      if [ ! -f "$PLAN" ]; then
+                        echo "no plan for dev — nothing changed, skipping"
+                        exit 0
+                      fi
                       cd $(tfDir)
-                      terraform init -input=false
-                      terraform apply -input=false -auto-approve \
-                        -var-file=envs/dev.tfvars
+                      terraform init -input=false \
+                        -backend-config="resource_group_name=rg-tfstate-dev" \
+                        -backend-config="storage_account_name=sttfstatedev" \
+                        -backend-config="container_name=tfstate" \
+                        -backend-config="key=dev/landing-zone.tfstate"
+                      terraform apply -input=false "$PLAN"
 
   - stage: Apply_Uat
     displayName: 'apply → uat'
@@ -176,20 +234,33 @@ stages:
             deploy:
               steps:
                 - checkout: self
+                - download: current
+                  artifact: tfplans
                 - script: |
                     curl -sL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip
                     sudo unzip -o /tmp/tf.zip -d /usr/local/bin
+                    terraform version
                   displayName: 'install terraform'
                 - task: AzureCLI@2
+                  displayName: 'apply reviewed plan (uat)'
                   inputs:
                     azureSubscription: '$(azureServiceConnection)'
                     scriptType: 'bash'
                     scriptLocation: 'inlineScript'
                     inlineScript: |
                       set -euo pipefail
+                      PLAN="$(Pipeline.Workspace)/tfplans/tfplan-uat"
+                      if [ ! -f "$PLAN" ]; then
+                        echo "no plan for uat — nothing changed, skipping"
+                        exit 0
+                      fi
                       cd $(tfDir)
-                      terraform init -input=false
-                      terraform apply -input=false -auto-approve -var-file=envs/uat.tfvars
+                      terraform init -input=false \
+                        -backend-config="resource_group_name=rg-tfstate-uat" \
+                        -backend-config="storage_account_name=sttfstateuat" \
+                        -backend-config="container_name=tfstate" \
+                        -backend-config="key=uat/landing-zone.tfstate"
+                      terraform apply -input=false "$PLAN"
 
   - stage: Apply_Prod
     displayName: 'apply → prod'
@@ -204,17 +275,30 @@ stages:
             deploy:
               steps:
                 - checkout: self
+                - download: current
+                  artifact: tfplans
                 - script: |
                     curl -sL https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip -o /tmp/tf.zip
                     sudo unzip -o /tmp/tf.zip -d /usr/local/bin
+                    terraform version
                   displayName: 'install terraform'
                 - task: AzureCLI@2
+                  displayName: 'apply reviewed plan (prod)'
                   inputs:
                     azureSubscription: '$(azureServiceConnection)'
                     scriptType: 'bash'
                     scriptLocation: 'inlineScript'
                     inlineScript: |
                       set -euo pipefail
+                      PLAN="$(Pipeline.Workspace)/tfplans/tfplan-prod"
+                      if [ ! -f "$PLAN" ]; then
+                        echo "no plan for prod — nothing changed, skipping"
+                        exit 0
+                      fi
                       cd $(tfDir)
-                      terraform init -input=false
-                      terraform apply -input=false -auto-approve -var-file=envs/prod.tfvars
+                      terraform init -input=false \
+                        -backend-config="resource_group_name=rg-tfstate-prod" \
+                        -backend-config="storage_account_name=sttfstateprod" \
+                        -backend-config="container_name=tfstate" \
+                        -backend-config="key=prod/landing-zone.tfstate"
+                      terraform apply -input=false "$PLAN"

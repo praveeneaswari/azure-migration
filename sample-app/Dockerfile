@@ -2,7 +2,11 @@
 # Trivy gate fails on HIGH/CRITICAL CVEs and on DS002 (root user).
 # Build: DOCKER_BUILDKIT=1 docker build -t <acr>/sample-app:<git-sha> .
 
-FROM python:3.12-slim@sha256:REPLACE_WITH_PinnedDigest AS base
+# Pinned digest for python:3.12-slim (multi-arch index).
+# Resolved 2026-12-06 from registry-1.docker.io — image version
+# 3.12.16-slim-trixie, built 2026-11-24.
+# Refresh with: docker buildx imagetools inspect python:3.12-slim
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS base
 
 # Non-root from the start (Kyverno also enforces runAsNonRoot)
 RUN groupadd --gid 10001 app \

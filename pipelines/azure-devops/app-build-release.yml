@@ -53,7 +53,9 @@ variables:
   - name: imageTag
     value: '$(Build.BuildId)'
   - name: acrName
-    value: 'acrnw-<subscription-suffix>' # fill in
+    # Resolve from the azdo-platform variable group. A literal placeholder
+    # like 'acrnw-<subscription-suffix>' made `az acr login` fail on line 1.
+    value: '$(ACR_NAME)'
 
 stages:
   # ============================================================ ANALYSE (PR)
@@ -92,10 +94,17 @@ stages:
               version: '8.x'
 
           - script: |
+              # Makefile lives in sample-app/, not the repo root — running
+              # `make test` from root silently skipped coverage entirely,
+              # leaving Sonar's "coverage on new code >= 80%" gate with no data.
+              # pytest/pytest-cov live in requirements-dev.txt (not shipped).
+              cd $(Build.SourcesDirectory)/sample-app
+              pip install -r requirements.txt -r requirements-dev.txt
               if [ -f Makefile ] && grep -q '^test:' Makefile; then
                 make test
               else
-                echo "no make test target — skipping coverage run"
+                echo "no make test target — failing"
+                exit 1
               fi
             displayName: 'unit tests (feeds coverage gate)'
             continueOnError: false
@@ -118,9 +127,10 @@ stages:
 
           - script: |
               pip install pip-audit
-              pip-audit --strict --require-hashes=false -r requirements.txt || true
-              # OWASP Dependency-Check alternative:
-              # dependency-check --project $(Build.Repository.Name) --scan . --failOnCVSS 7
+              # Was `|| true` — a fail-closed SCA gate that never failed.
+              # Path corrected: requirements.txt lives in sample-app/.
+              pip-audit --strict --require-hashes=false \
+                -r $(Build.SourcesDirectory)/sample-app/requirements.txt
             displayName: 'pip-audit / Dependency-Check (SCA)'
 
       - job: iac
@@ -128,7 +138,11 @@ stages:
         steps:
           - script: |
               pip install checkov
-              checkov -d $(Build.SourcesDirectory) --framework terraform,kubernetes --output cli --quiet || true
+              # Was `|| true` — the IaC gate advertised as fail-closed was a
+              # no-op. Config passed so it matches the other pipelines.
+              checkov -d $(Build.SourcesDirectory) --framework terraform,kubernetes \
+                --checkov-config $(Build.SourcesDirectory)/security/checkov.yaml \
+                --output cli --quiet
             displayName: 'Checkov (terraform + k8s manifests)'
 
   # ======================================================= BUILD & SIGN
@@ -151,10 +165,14 @@ stages:
                 az acr login --name $(acrName)
                 FULL_TAG="$(acrName).azurecr.io/$(imageRepo):$(imageTag)"
 
-                # Build with BuildKit, non-root (docs/05 supply chain)
+                # Build with BuildKit, non-root (docs/05 supply chain).
+                # Context MUST be sample-app/ — building from the repo root
+                # finds no Dockerfile (it lives in sample-app/).
                 DOCKER_BUILDKIT=1 docker build \
+                  -f $(Build.SourcesDirectory)/sample-app/Dockerfile \
                   --build-arg BUILDKIT_INLINE_CACHE=1 \
-                  -t "$FULL_TAG" .
+                  -t "$FULL_TAG" \
+                  $(Build.SourcesDirectory)/sample-app
 
                 # Image SAST — CRITICAL/HIGH CVE fails the build (docs/05 §2)
                 trivy image --config $(Build.SourcesDirectory)/security/trivy.yaml \
@@ -194,7 +212,9 @@ stages:
   - stage: Deploy_Dev
     displayName: 'Deploy → dev'
     dependsOn: Build
-    condition: succeeded()
+    # Previously plain succeeded() with no branch guard, so any PR deployed
+    # to dev before merge — contradicting docs/04 ("PR ──gates──▶ merge").
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
     jobs:
       - deployment: deploy_dev
         environment: 'app-dev'
@@ -258,12 +278,20 @@ stages:
                 # Smoke tests — failure blocks the release (docs/04 §4)
                 - script: |
                     set -euo pipefail
-                    # Read the deployed URL from deployment output / known name
                     case "${{ parameters.target }}" in
                       appservice) SMOKE_URL="https://app-nw-dev-web.azurewebsites.net" ;;
-                      aks|aca)    SMOKE_URL="http://dev.smoke.placeholder" ;;
                       vmss)       SMOKE_URL="http://ilb-nw-dev-app:8080" ;;
+                      aks|aca)
+                        # Was a literal placeholder that failed every run for
+                        # the default target (aca). Fail fast with the fix.
+                        SMOKE_URL="${DEV_SMOKE_URL:-}"
+                        if [ -z "$SMOKE_URL" ]; then
+                          echo "##vso[task.logissue type=error]DEV_SMOKE_URL is not set in the azdo-platform variable group — cannot smoke test target '${{ parameters.target }}'"
+                          exit 1
+                        fi
+                        ;;
                     esac
+                    echo "smoke testing $SMOKE_URL/healthz"
                     curl -fsS --retry 5 --retry-delay 10 "$SMOKE_URL/healthz" || exit 1
                   displayName: 'smoke tests'
 
@@ -285,7 +313,9 @@ stages:
                 -r /out/zap-report.html -J /out/zap-report.json
             displayName: 'ZAP baseline scan'
             env:
-              TARGET_URL: 'https://dev.smoke.placeholder' # fill with dev URL
+              # Was a literal placeholder — ZAP scanned nothing useful and
+              # failed for a reason nobody could diagnose.
+              TARGET_URL: '$(DEV_APP_URL)'
 
           # Exit code 2+ from zap-baseline = FAIL items → block promotion
           - script: |
@@ -364,8 +394,12 @@ stages:
                       case "${{ parameters.target }}" in
                         appservice) SMOKE_URL="https://app-nw-uat-web.azurewebsites.net" ;;
                         vmss)       SMOKE_URL="http://ilb-nw-uat-app:8080" ;;
-                        aks|aca)    SMOKE_URL="http://uat.smoke.placeholder" ;; # internal — probe via App GW/jumpbox
+                        aks|aca)    SMOKE_URL="${UAT_SMOKE_URL:-}" ;; # internal — probe via App GW/jumpbox
                       esac
+                      if [ -z "$SMOKE_URL" ]; then
+                        echo "##vso[task.logissue type=error]UAT_SMOKE_URL not set in azdo-platform — cannot health-gate uat"
+                        exit 1
+                      fi
                       curl -fsS --retry 5 --retry-delay 10 "$SMOKE_URL/healthz"
 
   # ======================================================= APPROVAL → PROD
@@ -401,7 +435,9 @@ stages:
                             --name aks-nw-prod --overwrite-existing
                           PREV=$(kubectl get deploy sample-app -n app \
                             -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
-                          HEALTH_URL="https://prod.smoke.placeholder/healthz" # internal — probe via App GW/jumpbox
+                          # Was a placeholder — the health gate (and therefore
+                          # auto-rollback) would key off a URL that never resolves.
+                          HEALTH_URL="${PROD_SMOKE_URL:-}/healthz"
                           ;;
                         aca)
                           # newest active revision = the one currently serving
@@ -409,7 +445,7 @@ stages:
                           PREV=$(az containerapp revision list --name ca-nw-prod-app --resource-group "$RG" \
                             --query "sort_by([?properties.active], &properties.createdTime)[-1].name" \
                             -o tsv 2>/dev/null || true)
-                          HEALTH_URL="https://prod.smoke.placeholder/healthz" # ACA env is internal
+                          HEALTH_URL="${PROD_SMOKE_URL:-}/healthz" # ACA env is internal
                           ;;
                         appservice)
                           PREV="staging-swap"   # rollback = swap back (swap is symmetric)
@@ -460,6 +496,13 @@ stages:
                       DEPLOYED=1
 
                       # ---- 3. health window: 12 x 10s → auto-rollback ------
+                      # Fail fast if the health URL was never configured —
+                      # otherwise HEALTH_OK stays 0 and the pipeline rolls
+                      # back a healthy deploy against a URL that never resolves.
+                      if [ -z "${HEALTH_URL:-}" ] || [ "$HEALTH_URL" = "/healthz" ]; then
+                        echo "##vso[task.logissue type=error]PROD_SMOKE_URL not set in azdo-platform for target $TARGET — refusing to run the health/rollback gate"
+                        exit 1
+                      fi
                       HEALTH_OK=0
                       for _ in $(seq 1 12); do
                         if curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then

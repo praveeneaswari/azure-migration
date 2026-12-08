@@ -43,17 +43,24 @@ stages:
               inlineScript: |
                 set -euo pipefail
                 az bicep install
-                for env in dev uat prod; do
+                # sandbox is a valid environment (main.bicep @allowed) but was
+                # missing here, so it could never be linted or what-if'd
+                for env in dev uat prod sandbox; do
                   echo "=== building for $env ==="
                   az bicep build --file $(bicepDir)/main.bicep \
                     --params $(bicepDir)/envs/$env.bicepparam \
                     --outfile $(Pipeline.Workspace)/arm-$env.json
                 done
 
-          # SAST for IaC — any HIGH blocks the PR (docs/05 §1)
+          # SAST for IaC — any HIGH blocks the PR (docs/05 §1).
+          # --checkov-config was missing here, so security/checkov.yaml (and
+          # its CKV_AZURE_35 skip) applied only on the Terraform pipeline:
+          # the same commit could pass AzDO P2 and fail P1.
           - script: |
               pip install checkov
-              checkov -d $(Pipeline.Workspace) --framework arm --output cli --quiet
+              checkov -d $(Pipeline.Workspace) --framework arm \
+                --checkov-config $(Build.SourcesDirectory)/security/checkov.yaml \
+                --output cli --quiet
             displayName: 'Checkov (ARM template scan)'
 
           - script: |
@@ -66,11 +73,17 @@ stages:
   - stage: WhatIf
     displayName: 'what-if review'
     dependsOn: Validate
-    condition: and(succeeded(), ne(variables['Build.Reason'], 'IndividualCI'))
+    # Was ne(Build.Reason,'IndividualCI'), which skipped WhatIf on every merge
+    # to main — so Deploy_* (which require succeeded()) skipped too and the
+    # pipeline could never deploy automatically.
+    condition: succeeded()
     jobs:
       - job: what_if
         displayName: 'az deployment sub what-if'
         steps:
+          - checkout: self
+            fetchDepth: 0   # env detection diffs against origin/<target>
+
           - task: AzureCLI@2
             inputs:
               azureSubscription: '$(azureServiceConnection)'
@@ -78,9 +91,14 @@ stages:
               scriptLocation: 'inlineScript'
               inlineScript: |
                 set -euo pipefail
-                # Target env = changed param file (default dev)
-                CHANGED=$(git diff --name-only origin/$(System.PullRequest.TargetBranchName) HEAD -- 'infra/bicep/envs/' || true)
-                ENV=$(echo "$CHANGED" | grep -oE '(dev|uat|prod)\.bicepparam' | head -1 | sed 's/.bicepparam//')
+                # PR -> diff against target branch; merge -> previous commit.
+                if [ -n "${SYSTEM_PULLREQUEST_TARGETBRANCHNAME:-}" ]; then
+                  BASE="origin/${SYSTEM_PULLREQUEST_TARGETBRANCHNAME}"
+                else
+                  BASE="origin/main~1"
+                fi
+                CHANGED=$(git diff --name-only "$BASE" HEAD -- 'infra/bicep/envs/' || true)
+                ENV=$(echo "$CHANGED" | grep -oE '(dev|uat|prod|sandbox)\.bicepparam' | head -1 | sed 's/.bicepparam//')
                 ENV=${ENV:-dev}
                 echo "What-if for: $ENV"
                 az deployment sub what-if \

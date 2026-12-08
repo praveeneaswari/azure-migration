@@ -17,6 +17,15 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  # TARGET was documented as "override via workflow_dispatch input" but no
+  # workflow_dispatch trigger existed — adding it so the override is real.
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Compute target'
+        type: choice
+        default: aca
+        options: [aks, aca, appservice, vmss]
 
 permissions:
   id-token: write # OIDC federated credential
@@ -25,8 +34,9 @@ permissions:
   pull-requests: write
 
 env:
-  ACR_NAME: acrnw-<subscription-suffix> # fill in
-  TARGET: aca # override via workflow_dispatch input or repo variable
+  # Resolved from repo/org variable ACR_NAME. The literal placeholder
+  # 'acrnw-<subscription-suffix>' made `az acr login` fail on line 1.
+  ACR_NAME: ${{ vars.ACR_NAME }}
 
 jobs:
   # ============================================================ ANALYSE (PR)
@@ -70,12 +80,15 @@ jobs:
           trivy-config: security/trivy.yaml
 
       # IaC in the app repo (k8s manifests, terraform)
+      # config_file added so security/checkov.yaml applies here too — without
+      # it the same commit could pass AzDO P3 and fail this job.
       - name: Checkov (IaC)
         uses: bridgecrewio/checkov-action@v12
         with:
           directory: .
           framework: kubernetes,terraform
           soft_fail: false
+          config_file: security/checkov.yaml
 
   # ======================================================= BUILD & SIGN
   build:
@@ -97,7 +110,12 @@ jobs:
           set -euo pipefail
           az acr login --name $ACR_NAME
           FULL_TAG="$ACR_NAME.azurecr.io/${{ github.repository }}:${{ github.sha }}"
-          DOCKER_BUILDKIT=1 docker build -t "$FULL_TAG" .
+          # Context must be sample-app/ — the Dockerfile lives there, not at
+          # the repo root.
+          DOCKER_BUILDKIT=1 docker build \
+            -f "${{ github.workspace }}/sample-app/Dockerfile" \
+            -t "$FULL_TAG" \
+            "${{ github.workspace }}/sample-app"
           echo "FULL_TAG=$FULL_TAG" >> "$GITHUB_ENV"
 
       # Image SAST — CRITICAL/HIGH CVE fails the build (docs/05 §2)
@@ -196,8 +214,20 @@ jobs:
           set -euo pipefail
           case "${{ vars.COMPUTE_TARGET || 'aca' }}" in
             appservice) SMOKE_URL="https://app-nw-dev-web.azurewebsites.net" ;;
-            *)          SMOKE_URL="http://dev.smoke.placeholder" ;;
+            vmss)       SMOKE_URL="http://ilb-nw-dev-app:8080" ;;
+            *)
+              # Was a literal 'http://dev.smoke.placeholder' which made this
+              # gate fail on every run for no diagnosable reason. Now it fails
+              # fast with the exact remediation.
+              SMOKE_URL="${{ vars.DEV_SMOKE_URL }}"
+              if [ -z "$SMOKE_URL" ]; then
+                echo "::error::DEV_SMOKE_URL repo variable is not set."
+                echo "::error::Set it to the dev /healthz base URL (e.g. https://app-nw-dev-web.azurewebsites.net) or set COMPUTE_TARGET=appservice."
+                exit 1
+              fi
+              ;;
           esac
+          echo "smoke testing $SMOKE_URL/healthz"
           curl -fsS --retry 5 --retry-delay 10 "$SMOKE_URL/healthz"
 
   # ================================================================ DAST

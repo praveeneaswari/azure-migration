@@ -14,7 +14,9 @@ htmlcov/
 crash.log
 crash.*.log
 tfplan
+tfplan-*
 plan.json
+plan-*.json
 
 # --- Bicep / ARM ---
 *.json.bak

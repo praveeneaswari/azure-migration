@@ -36,13 +36,30 @@ spec:
       verifyImages:
         - imageReferences:
             - "acrnw-*.azurecr.io/*"
+          # Two OR'd attestors: either signature satisfies the policy.
+          # entry 1 — GitHub Actions keyless (issuer exists only on GitHub)
+          # entry 2 — static public key, for Azure DevOps, which has NO
+          #           token.actions.githubusercontent.com issuer and therefore
+          #           could never satisfy entry 1 (AKS deploys were unwinnable).
           attestors:
             - entries:
                 - keyless:
-                    subject: "https://github.com/northwind/*"
+                    # real repo slug from .git/config — the previous
+                    # "https://github.com/northwind/*" matched nothing
+                    subject: "https://github.com/praveeneaswari/*"
                     issuer: "https://token.actions.githubusercontent.com"
                     rekor:
                       url: https://rekor.sigstore.dev
+                - keys:
+                    # PROVISIONING REQUIRED before this entry can pass:
+                    #   1. cosign generate-key-pair   (keep .key as a pipeline
+                    #      secret — never commit it)
+                    #   2. paste the .pub file contents as the value below
+                    #   3. AzDO signs with:
+                    #        cosign sign --key "$COSIGN_KEY" --yes <image>@<digest>
+                    # Until provisioned this entry simply never matches, so the
+                    # policy still passes via the GitHub keyless entry above.
+                    publicKey: "REPLACE_WITH_COSIGN_PUBLIC_KEY"
 ---
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy

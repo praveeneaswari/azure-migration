@@ -59,11 +59,20 @@ if ($SubscriptionId) {
   if ($LASTEXITCODE -ne 0) { throw "az account set failed for $SubscriptionId" }
 }
 
-# Run an az command; returns $null on failure (list commands are best-effort).
+# Run an az command. Returns the command output, or $null on failure.
+# $FailHard marks an action (start/stop/deallocate) whose failure must make
+# the whole script exit non-zero — list commands stay best-effort.
+$script:AzFailures = @()
 function Invoke-Az {
-  param([string[]] $CliArgs)
+  param([string[]] $CliArgs, [switch] $FailHard)
   $out = & az @CliArgs 2>$null
-  if ($LASTEXITCODE -ne 0) { return $null }
+  if ($LASTEXITCODE -ne 0) {
+    if ($FailHard) {
+      $script:AzFailures += "az $($CliArgs -join ' ') -> exit $LASTEXITCODE"
+      Write-Host "  [FAIL] az $($CliArgs -join ' ') (exit $LASTEXITCODE)"
+    }
+    return $null
+  }
   return @($out)
 }
 
@@ -88,8 +97,9 @@ foreach ($envName in $Environments) {
     foreach ($cluster in (Invoke-Az @('aks', 'list', '-g', $rg, '--query', '[].name', '-o', 'tsv'))) {
       if (-not $cluster) { continue }
       if ($PSCmdlet.ShouldProcess($cluster, "az aks $($Action.ToLower())")) {
-        Invoke-Az @('aks', $Action.ToLower(), '-g', $rg, '-n', $cluster)
-        $done += "aks/$cluster -> $($Action.ToLower())ed"
+        if (Invoke-Az @('aks', $Action.ToLower(), '-g', $rg, '-n', $cluster) -FailHard) {
+          $done += "aks/$cluster -> $($Action.ToLower())ed"
+        }
       }
     }
 
@@ -97,8 +107,9 @@ foreach ($envName in $Environments) {
     foreach ($ss in (Invoke-Az @('vmss', 'list', '-g', $rg, '--query', '[].name', '-o', 'tsv'))) {
       if (-not $ss) { continue }
       if ($PSCmdlet.ShouldProcess($ss, "az vmss $target")) {
-        Invoke-Az @('vmss', $target, '-g', $rg, '-n', $ss)
-        $done += "vmss/$ss -> $target"
+        if (Invoke-Az @('vmss', $target, '-g', $rg, '-n', $ss) -FailHard) {
+          $done += "vmss/$ss -> $target"
+        }
       }
     }
 
@@ -106,8 +117,9 @@ foreach ($envName in $Environments) {
     foreach ($vm in (Invoke-Az @('vm', 'list', '-g', $rg, '--query', '[].name', '-o', 'tsv'))) {
       if (-not $vm) { continue }
       if ($PSCmdlet.ShouldProcess($vm, "az vm $target")) {
-        Invoke-Az @('vm', $target, '-g', $rg, '-n', $vm)
-        $done += "vm/$vm -> $target"
+        if (Invoke-Az @('vm', $target, '-g', $rg, '-n', $vm) -FailHard) {
+          $done += "vm/$vm -> $target"
+        }
       }
     }
 
@@ -131,3 +143,18 @@ Write-Host ''
 Write-Host "=== non-prod $Action summary ==="
 if ($done) { $done | ForEach-Object { Write-Host "  [ok] $_" } } else { Write-Host '  (nothing to do)' }
 $notes | Sort-Object -Unique | ForEach-Object { Write-Host "  [note] $_" }
+
+# Fail closed: a failed Monday start must leave dev/uat dark AND the pipeline
+# red. Previously every az failure was swallowed, so nonprod-schedule.yml went
+# green even when nothing had actually started.
+if ($script:AzFailures.Count -gt 0) {
+  Write-Host ''
+  Write-Host "=== $($script:AzFailures.Count) FAILURE(S) ===" -ForegroundColor Red
+  $script:AzFailures | ForEach-Object { Write-Host "  [FAIL] $_" -ForegroundColor Red }
+  if ($WhatIfPreference) {
+    Write-Host '  (WhatIf — not failing the run)'
+    exit 0
+  }
+  exit 1
+}
+exit 0
