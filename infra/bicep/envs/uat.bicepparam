@@ -32,10 +32,32 @@ param deployConnectivity = false
 // API Management ON (docs/10): Consumption tier = $0 idle (per-call billing)
 param deployApim = true
 
+// Public frontend OFF (docs/08 §2): WAF_v2 ≈ $150-200/mo standing — flip on
+// only for release-candidate test windows (with deployDns + the A record).
+param deployAppgw = false
+param deployDns = true
+param deployAgic = false // AGIC hands the gateway to AKS Ingress (docs/03 §2)
+
 param deployAks = true
 param deployContainerApps = true
 param deployAppService = true
 param deployVmss = true
+
+// Non-prod Defender posture (matches dev): no paid plans standing, free
+// Cloud Posture only. Without this override all 10 paid plans defaulted to
+// true (~$30-60/mo), contradicting the docs/08 cost audit.
+param defenderPlans = {
+  virtualMachines: false
+  containers: false
+  appServices: false
+  storageAccounts: false
+  keyVaults: false
+  sqlServers: false
+  kubernetesService: false
+  containerRegistry: false
+  dns: false
+  cloudPosture: true
+}
 
 param firewallSku = 'Standard'
 param vpnGwSku = 'VpnGw1'

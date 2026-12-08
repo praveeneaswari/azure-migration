@@ -20,13 +20,28 @@ terraform {
     }
   }
 
-  # Remote state — replace with your backend (Storage + state container + SAS/oidc)
-  # backend "azurerm" {
-  #   resource_group_name  = "rg-tfstate-prod"
-  #   storage_account_name = "sttfstateprod"
-  #   container_name       = "tfstate"
-  #   key                  = "landing-zone.tfstate"
-  # }
+  # Remote state — partial configuration. The backend block is deliberately
+  # empty here: values are supplied at init time via -backend-config so a
+  # single state backend config serves dev/uat/prod/sandbox.
+  #
+  #   terraform init \
+  #     -backend-config="resource_group_name=rg-tfstate-${ENV}" \
+  #     -backend-config="storage_account_name=sttfstate${ENV}" \
+  #     -backend-config="container_name=tfstate" \
+  #     -backend-config="key=${ENV}/landing-zone.tfstate"
+  #
+  # Bootstrap (once per env, then never again):
+  #   az group create -n rg-tfstate-$ENV -l $LOCATION
+  #   az storage account create -n sttfstate$ENV -g rg-tfstate-$ENV \
+  #     --sku Standard_LRS --kind StorageV2 --min-tls-version TLS1_2 \
+  #     --allow-blob-public-access false
+  #   az storage container create -n tfstate \
+  #     --account-name sttfstate$ENV --auth-mode login
+  #
+  # State must be remote before any real apply: on an ephemeral CI runner a
+  # local state file means every run starts from empty state against a
+  # non-empty subscription.
+  backend "azurerm" {}
 }
 
 provider "azurerm" {

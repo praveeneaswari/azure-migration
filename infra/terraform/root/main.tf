@@ -16,6 +16,12 @@ locals {
   # dependency (appservice still consumes apim's egress IPs for its allow rule).
   appsvc_hostname  = "app-${local.name_prefix}-web.azurewebsites.net"
   apim_backend_url = var.compute_options.appservice ? "https://${local.appsvc_hostname}" : ""
+
+  # Public frontend: the A record is derived from the zone + hostname so the
+  # dns module never has to know about the gateway (no dns <-> appgw cycle).
+  appgw_hostname = coalesce(var.appgw_hostname, "www.${var.dns_zone_name}")
+  # record name relative to the apex ('' = apex record)
+  appgw_dns_name = local.appgw_hostname == var.dns_zone_name ? "" : trimsuffix(local.appgw_hostname, ".${var.dns_zone_name}")
 }
 
 data "azurerm_client_config" "current" {}
@@ -138,19 +144,29 @@ module "aks" {
   count  = var.compute_options.aks ? 1 : 0
   source = "../modules/aks"
 
-  name_prefix      = local.name_prefix
-  location         = var.location
-  rg_name          = azurerm_resource_group.spoke.name
-  tags             = local.base_tags
-  vnet_id          = module.network.spoke_vnet_id
-  node_subnet_id   = module.network.spoke_subnet_ids["aks-nodes"]
-  pod_cidr         = var.pod_overlay_cidr
+  name_prefix    = local.name_prefix
+  location       = var.location
+  rg_name        = azurerm_resource_group.spoke.name
+  tags           = local.base_tags
+  vnet_id        = module.network.spoke_vnet_id
+  node_subnet_id = module.network.spoke_subnet_ids["aks-nodes"]
+  pod_cidr       = var.pod_overlay_cidr
+  # userDefinedRouting only valid when a firewall supplies the default route
+  deploy_firewall  = var.deploy_firewall
   node_count       = var.aks_node_count
   vm_size          = var.aks_vm_size
   acr_id           = module.security.acr_id
   key_vault_id     = module.security.key_vault_id
   log_analytics_id = module.monitoring.log_analytics_workspace_id
   aad_tenant_id    = data.azurerm_client_config.current.tenant_id
+  # previously never passed -> no AAD admin group with local accounts disabled
+  admin_group_object_ids = var.admin_group_object_ids
+
+  # AGIC (docs/03 §2): only when the gateway exists AND AGIC is the chosen
+  # routing owner — the module drops its platform rules accordingly.
+  deploy_agic     = var.deploy_agic
+  appgw_id        = try(module.appgateway[0].id, null)
+  appgw_subnet_id = module.network.spoke_subnet_ids["appgw"]
 }
 
 module "containerapps" {
@@ -226,4 +242,52 @@ module "apim" {
 
   app_insights_instrumentation_key = module.monitoring.app_insights_instrumentation_key
   log_analytics_id                 = module.monitoring.log_analytics_workspace_id
+}
+
+# --- 9. Public frontend (docs/02 §6/§7) ------------------------------------
+# The only address a customer's resolver ever learns: DNS A record -> this
+# gateway's static IP. Nothing behind it carries a public IP.
+
+module "appgateway" {
+  count  = var.deploy_appgw ? 1 : 0
+  source = "../modules/appgateway"
+
+  name_prefix = local.name_prefix
+  location    = var.location
+  rg_name     = azurerm_resource_group.spoke.name
+  tags        = local.base_tags
+  subnet_id   = module.network.spoke_subnet_ids["appgw"]
+
+  hostname = local.appgw_hostname
+  capacity = var.appgw_capacity
+
+  # One routing owner per gateway: AGIC when enabled (it rewrites listeners,
+  # rules and certs from Ingress objects), otherwise the platform rules.
+  manage_routing = !var.deploy_agic
+
+  # Rehost path: the VMSS internal LB is the backend. try() keeps this an
+  # empty pool when the vmss option is off (502 until a backend is wired).
+  backend_addresses = try([module.vmss[0].ilb_private_ip], [])
+  backend_port      = 8080
+}
+
+module "dns" {
+  count  = var.deploy_dns ? 1 : 0
+  source = "../modules/dns"
+
+  # hub RG: DNS lives with the other shared name services (docs/02 §6 puts
+  # the DNS Private Resolver here too)
+  rg_name   = azurerm_resource_group.hub.name
+  tags      = local.base_tags
+  zone_name = var.dns_zone_name
+
+  # A record -> gateway IP. try() yields no records when the gateway is off,
+  # so the zone still deploys and can be delegated independently (docs/02 §6).
+  records = [
+    for ip in try([module.appgateway[0].public_ip], []) : {
+      name    = local.appgw_dns_name
+      ttl     = 300 # lower before cutover so a rollback DNS flip is quick (docs/06 §4)
+      records = [ip]
+    }
+  ]
 }

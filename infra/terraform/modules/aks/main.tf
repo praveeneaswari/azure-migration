@@ -14,6 +14,13 @@ variable "vnet_id" { type = string }
 variable "node_subnet_id" { type = string }
 variable "pod_cidr" { type = string } # overlay range from docs/02 §2
 
+# Drives outbound_type: userDefinedRouting is only valid when a firewall
+# supplies the subnet's default route.
+variable "deploy_firewall" {
+  type    = bool
+  default = false
+}
+
 variable "node_count" {
   type    = number
   default = 3
@@ -33,6 +40,29 @@ variable "admin_group_object_ids" {
   description = "Entra ID group IDs allowed cluster-admin (PIM-managed group)."
   type        = list(string)
   default     = []
+}
+
+# --- AGIC (docs/03 §2) — ingress via the platform App Gateway --------------
+# Off by default: AGIC takes over the gateway's listeners/rules (see
+# modules/appgateway manage_routing), so exactly one routing owner per
+# gateway. Enable deploy_agic at the root once the app ships its Ingress.
+
+variable "deploy_agic" {
+  type        = bool
+  default     = false
+  description = "Enable the applicationgw ingress addon bound to an existing gateway."
+}
+
+variable "appgw_id" {
+  type        = string
+  default     = null
+  description = "Existing Application Gateway ID (required when deploy_agic=true)."
+}
+
+variable "appgw_subnet_id" {
+  type        = string
+  default     = null
+  description = "App Gateway subnet — AGIC identity needs Network Contributor on it."
 }
 
 # --- Cluster ---------------------------------------------------------------
@@ -60,18 +90,23 @@ resource "azurerm_kubernetes_cluster" "main" {
     network_plugin_mode = "overlay" # docs/03 Option A
     pod_cidr            = var.pod_cidr
     network_policy      = "cilium"
-    outbound_type       = "userDefinedRouting" # egress via firewall UDR
-    service_cidr        = "10.0.0.0/16"        # cluster service CIDR (non-overlapping)
-    dns_service_ip      = "10.0.0.10"
+    # userDefinedRouting needs a firewall-supplied default route; dev/uat/sandbox
+    # run deploy_firewall=false, leaving nodes with a UDR and no default route,
+    # no NAT gateway and no public IPs (no egress at all).
+    outbound_type = var.deploy_firewall ? "userDefinedRouting" : "loadBalancer"
+    # MUST NOT overlap onpremCidrs (10.0.0.0/8, 192.168.0.0/16) — the previous
+    # 10.0.0.0/16 sat inside the on-prem /8. RFC6598 CGNAT range instead.
+    service_cidr = "100.64.0.0/16" # cluster service CIDR (non-overlapping)
+    # must be a member of service_cidr — 10.0.0.10 is not inside 100.64.0.0/16
+    dns_service_ip = "100.64.0.10"
   }
 
-  dynamic "azure_active_directory_role_based_access_control" {
-    for_each = length(var.admin_group_object_ids) > 0 ? [1] : []
-    content {
-      tenant_id              = var.aad_tenant_id
-      admin_group_object_ids = var.admin_group_object_ids
-      azure_rbac_enabled     = true
-    }
+  # Always declared: local_account_disabled = true means that with no AAD
+  # profile nobody can authenticate to the cluster at all.
+  azure_active_directory_role_based_access_control {
+    tenant_id              = var.aad_tenant_id
+    admin_group_object_ids = var.admin_group_object_ids
+    azure_rbac_enabled     = true
   }
 
   # azurerm 4.x: the system pool MUST live in default_node_pool (min 1 block)
@@ -103,6 +138,15 @@ resource "azurerm_kubernetes_cluster" "main" {
 
   key_vault_secrets_provider {
     secret_rotation_enabled = true
+  }
+
+  # AGIC bound to the landing zone's App Gateway (docs/03 §2). The addon's
+  # identity is created with the cluster, so its RBAC is granted below.
+  dynamic "ingress_application_gateway" {
+    for_each = var.deploy_agic && var.appgw_id != null ? [1] : []
+    content {
+      gateway_id = var.appgw_id
+    }
   }
 
   monitor_metrics {
@@ -153,6 +197,30 @@ resource "azurerm_role_assignment" "kv_secrets_user" {
   scope                = var.key_vault_id
   role_definition_name = "Key Vault Secrets User"
   principal_id         = azurerm_kubernetes_cluster.main.identity[0].principal_id
+}
+
+# --- AGIC RBAC (docs/03 §2) -------------------------------------------------
+# The addon identity is minted with the cluster and starts reconciling
+# immediately; skip_service_principal_aad_check avoids the AAD replication
+# race on first apply. AGIC needs Contributor on the gateway (to write
+# listeners/rules) and Network Contributor on its subnet (backend pools).
+
+resource "azurerm_role_assignment" "agic_appgw_contributor" {
+  count = var.deploy_agic && var.appgw_id != null ? 1 : 0
+
+  scope                            = var.appgw_id
+  role_definition_name             = "Contributor"
+  principal_id                     = azurerm_kubernetes_cluster.main.ingress_application_gateway[0].ingress_application_gateway_identity[0].object_id
+  skip_service_principal_aad_check = true
+}
+
+resource "azurerm_role_assignment" "agic_subnet_network_contributor" {
+  count = var.deploy_agic && var.appgw_subnet_id != null ? 1 : 0
+
+  scope                            = var.appgw_subnet_id
+  role_definition_name             = "Network Contributor"
+  principal_id                     = azurerm_kubernetes_cluster.main.ingress_application_gateway[0].ingress_application_gateway_identity[0].object_id
+  skip_service_principal_aad_check = true
 }
 
 # Federated identity: let the "app" KSA pull KV secrets without secrets in Git

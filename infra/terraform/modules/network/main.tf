@@ -201,6 +201,17 @@ resource "azurerm_network_security_group" "appgw" {
     destination_address_prefix = "*"
   }
   security_rule {
+    name                       = "allow-appgw-v2-mgmt-in"
+    priority                   = 105
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "65200-65535"
+    source_address_prefix      = "AzureLoadBalancer"
+    destination_address_prefix = "*"
+  }
+  security_rule {
     name                       = "allow-lb-healthprobe-in"
     priority                   = 110
     direction                  = "Inbound"
@@ -209,6 +220,18 @@ resource "azurerm_network_security_group" "appgw" {
     source_port_range          = "*"
     destination_port_ranges    = ["80", "443"]
     source_address_prefix      = "AzureLoadBalancer"
+    destination_address_prefix = "*"
+  }
+  security_rule {
+    # port 80 must be open or the 80 -> 443 redirect listener is unreachable
+    name                       = "allow-internet-80-in"
+    priority                   = 120
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "80"
+    source_address_prefix      = "Internet"
     destination_address_prefix = "*"
   }
   security_rule {
@@ -260,6 +283,31 @@ resource "azurerm_network_security_group" "aks_nodes" {
     protocol                   = "Tcp"
     source_port_range          = "*"
     destination_port_ranges    = ["443", "10250", "10255"]
+    source_address_prefix      = "AzureLoadBalancer"
+    destination_address_prefix = "*"
+  }
+  security_rule {
+    # AKS control plane -> node traffic is VNet-sourced; without this the
+    # priority-4096 deny shadows Azure's default AllowVNetInBound.
+    name                       = "allow-vnet-controlplane-in"
+    priority                   = 115
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
+    source_address_prefix      = "VirtualNetwork"
+    destination_address_prefix = "*"
+  }
+  security_rule {
+    # LoadBalancer Services probe arbitrary node ports, not just 443
+    name                       = "allow-lb-nodeport-in"
+    priority                   = 116
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "30000-32767"
     source_address_prefix      = "AzureLoadBalancer"
     destination_address_prefix = "*"
   }

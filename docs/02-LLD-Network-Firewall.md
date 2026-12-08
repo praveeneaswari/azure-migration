@@ -41,8 +41,9 @@ flowchart TB
 
 Rules of the design:
 
-1. **No public IPs** on any VM, AKS node, or PaaS resource — only App Gateway, Firewall,
-   VPN Gateway and Bastion carry public IPs (all platform-managed).
+1. **No public IPs** on any VM, AKS node, or PaaS resource — only App Gateway,
+   API Management, Firewall, VPN Gateway and Bastion carry public IPs (all
+   platform-managed). The public DNS A record points at App Gateway only.
 2. **All egress** from a spoke goes to the firewall via a `0.0.0.0/0` UDR.
 3. **All east-west** between spokes is blocked at the firewall (default-deny; explicit allow).
 4. **Inbound internet** terminates on WAF (App Gateway / Front Door), never on a workload.
@@ -195,11 +196,17 @@ firewall UDR, so hybrid traffic flows to the gateway; everything else flows to t
 
 | Layer | Solution |
 |---|---|
-| Public | Azure DNS zone for `example.com` (fill in), DNSSEC optional |
+| Public | **Azure DNS zone** for `example.com` (fill in per env) — deployed by the `dns` module (Terraform `modules/dns`, Bicep `dns.bicep`) in the **hub** RG next to the Private Resolver; DNSSEC optional |
+| Public record | A record `www.<zone>` (or apex) → App Gateway static IP, TTL **300** (lower before cutover so a rollback DNS flip is quick — docs/06 §4). Delegation: point the registrar at the zone's name servers (output `dns_name_servers`) |
 | In-VNet | Azure default DNS (168.63.129.16) |
 | Private PaaS names | Azure Private DNS zones (`privatelink.*`) linked to hub + spokes |
 | Hybrid resolution | **Azure DNS Private Resolver** in hub: inbound endpoint for on-prem queries, forwarding ruleset sending `privatelink.*` → Azure; on-prem DNS gets conditional forwarders for the same zones |
 | Cluster | CoreDNS in AKS forwards non-cluster zones via `stubDomains` to the resolver |
+
+The public zone is the **only** name service a customer's recursive resolver
+ever reaches: `example.com` → A record → App Gateway. Nothing behind the
+gateway needs a public record (VMs, AKS nodes and PaaS are private — §1).
+Cost: ≈ $0.90/mo per zone (docs/08 §2) — OFF in sandbox, ON elsewhere.
 
 ## 7. Ingress / egress flows
 
@@ -208,14 +215,24 @@ firewall UDR, so hybrid traffic flows to the gateway; everything else flows to t
 ```mermaid
 sequenceDiagram
     participant U as User (Internet)
-    participant FD as Front Door / App GW WAF v2
+    participant R as Recursive resolver
+    participant FD as App GW WAF v2
     participant W as Workload (AKS/ACA/AppSvc/VMSS)
     participant D as Data (private endpoint)
-    U->>FD: HTTPS (OWASP CRS + bot rules)
-    FD->>W: HTTPS to private IP
+    U->>R: DNS query www.example.com
+    R->>FD: A record -> gateway static IP (TTL 300)
+    U->>FD: HTTPS :443 (OWASP CRS, KV cert)
+    FD->>FD: :80 -> 301 redirect to HTTPS
+    FD->>W: HTTP :8080 to private IP (VMSS internal LB / AGIC later)
     W->>D: HTTPS/SQL over private endpoint
     D-->>W: private IP only, no public exposure
 ```
+
+Implemented by the `appgateway` module (WAF_v2, zone-redundant static PIP,
+Key Vault cert via user-assigned identity, `/healthz` probe) — **ON in prod**,
+off in dev/uat/sandbox by cost audit (docs/08 §2). One routing owner per
+gateway: platform rules by default, AGIC when `deploy_agic` is flipped
+(docs/03 §2).
 
 **Egress (app → internet / on-prem):**
 

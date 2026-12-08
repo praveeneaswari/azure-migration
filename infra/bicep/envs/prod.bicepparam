@@ -42,6 +42,18 @@ param appsvcPlanSku = 'P1v3'
 // egress IPs (auto-wired into the App Service allow list)
 param apimSku = 'Standard'
 
+// Public frontend ON (docs/02 §7): WAF_v2 App Gateway + public DNS zone are
+// the customer-facing edge — the only things a resolver points at. Backend is
+// the VMSS internal LB (rehost path); ~$150-200/mo, budgeted in docs/08 §2.
+param deployAppgw = true
+param deployDns = true
+
+// Routing owner: platform rules (80->443, KV cert, VMSS backend) — works
+// out of the box. Flip to true to hand the gateway to AGIC when the AKS app
+// ships its Ingress + TLS secret; AGIC then drops these platform rules
+// (one owner per gateway — docs/03 §2).
+param deployAgic = false
+
 param tags = {
   workload: 'landing-zone'
   costcenter: 'platform-prod'

@@ -40,6 +40,12 @@ param deployConnectivity = false
 // API Management ON (docs/10): Consumption tier = $0 idle (per-call billing)
 param deployApim = true
 
+// Public frontend OFF — WAF_v2 ≈ $150-200/mo and a DNS zone ≈ $0.90/mo;
+// SANDBOX.md promises $0 standing cost. Flip both on for a short demo.
+param deployAppgw = false
+param deployDns = false
+param deployAgic = false
+
 param firewallSku = 'Standard'
 param vpnGwSku = 'VpnGw1'
 param connectivityMode = 'vpn'
@@ -47,6 +53,22 @@ param vmSku = 'Standard_D2s_v5'
 param aksNodeCount = 2
 param aksVmSize = 'Standard_D2s_v5'
 param appsvcPlanSku = 'B1v3'
+
+// SANDBOX.md promises Defender FREE tier (~$0). Without this override every
+// paid plan defaulted to true (~$30-60/mo standing), breaking the free-tier
+// contract. Cloud Posture is the only free plan.
+param defenderPlans = {
+  virtualMachines: false
+  containers: false
+  appServices: false
+  storageAccounts: false
+  keyVaults: false
+  sqlServers: false
+  kubernetesService: false
+  containerRegistry: false
+  dns: false
+  cloudPosture: true
+}
 
 param tags = {
   workload: 'landing-zone'

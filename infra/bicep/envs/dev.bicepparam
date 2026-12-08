@@ -32,6 +32,12 @@ param deployConnectivity = false
 // API Management ON (docs/10): Consumption tier = $0 idle (per-call billing)
 param deployApim = true
 
+// Public frontend OFF (docs/08 §2): WAF_v2 ≈ $150-200/mo standing. The
+// public DNS zone stays ON (~$0.90/mo) so delegation can be tested.
+param deployAppgw = false
+param deployDns = true
+param deployAgic = false // AGIC needs the gateway — and hands it the routing (docs/03 §2)
+
 // Decision deferred — all four built (docs/03)
 param deployAks = true
 param deployContainerApps = true

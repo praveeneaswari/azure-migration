@@ -28,7 +28,7 @@ flowchart LR
 | Aspect | Design |
 |---|---|
 | Network | Azure CNI **Overlay** (`network_plugin=azure`, `network_plugin_mode=overlay`, pod CIDR from address plan), outbound `userDefinedRouting` → firewall, NetworkPolicy = Cilium |
-| Ingress | AGIC-managed App Gateway WAF v2 in `appgw` subnet |
+| Ingress | App Gateway WAF v2 in `appgw` subnet — platform rules by default, **AGIC** when enabled (see below) |
 | Node pools | System pool (3× `Standard_D4s_v5`) + one user pool per workload team, autoscaled (KEDA + cluster autoscaler) |
 | Identity | System-assigned identity per cluster; **workload identity** for pods (no secrets in manifests) |
 | Images | ACR only, **cosign-verified at admission** (Kyverno), `:latest` denied |
@@ -38,6 +38,36 @@ flowchart LR
 | When to choose | Many interdependent services, service mesh/mTLS needed, teams already K8s-fluent, per-team isolation via namespaces |
 
 **Effort to first app:** 4–6 weeks (cluster + platform + first workload).
+
+### AGIC wiring — and the one-routing-owner rule
+
+The AGIC capability is fully built in both languages:
+
+| Piece | Terraform | Bicep |
+|---|---|---|
+| Addon bound to an existing gateway | `modules/aks` `dynamic "ingress_application_gateway"` | `modules/aks.bicep` `addonProfiles.ingressApplicationGateway` |
+| RBAC | `agic_appgw_contributor` (Contributor on the gateway) + `agic_subnet_network_contributor` (Network Contributor on its subnet), `skip_service_principal_aad_check` | same two grants with `principalType: 'ServicePrincipal'` |
+| Toggle | root `deploy_agic` (validated: needs `deploy_appgw && compute_options.aks`) | root `deployAgic` param |
+
+**Exactly one routing owner per gateway.** AGIC reconciles listeners, rules,
+backend pools and certificates from the cluster's `Ingress` objects — so the
+moment it is enabled it rewrites (and drops) the platform rules the
+`appgateway` module ships:
+
+- platform rules (default, `manage_routing = true`): `:80` → `:443` redirect,
+  Key Vault TLS cert, `/healthz` probe, VMSS internal-LB backend — works with
+  no application deployed;
+- AGIC (`manage_routing = false`): everything derives from `Ingress` +
+  TLS `Secret` in the cluster.
+
+Both are built, so the flip is one line in `envs/prod.tfvars`
+(`deploy_agic = true`) / `envs/prod.bicepparam` (`param deployAgic = true`),
+**once the AKS app ships its Ingress resource and TLS secret**. Until then
+leave it `false`: with AGIC on and no Ingress objects the gateway serves no
+routes (502), and the VMSS rehost backend is no longer wired.
+
+AGIC is `false` in **all four** environment files by default — it is a
+per-environment routing decision, not a global one.
 
 ## 2. Option B — Azure Container Apps
 

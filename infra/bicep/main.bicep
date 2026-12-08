@@ -56,13 +56,50 @@ param deployApim bool = true
 param apimSku string = 'Consumption'
 param apimCapacity int = 1
 
+// Public frontend (docs/02 §6/§7): WAF_v2 App Gateway + public DNS zone are
+// the customer-facing edge — the only things a customer's resolver points at.
+// OFF in sandbox/dev/uat (cost audit, docs/08 §2): WAF_v2 ≈ $150-200/mo
+// standing, DNS zone ≈ $0.90/mo. ON in prod.
+param deployAppgw bool = true
+param deployDns bool = true
+
+// Routing owner (docs/03 §2): false = platform rules (80->443, KV cert,
+// VMSS backend); true = AGIC owns listeners/rules from AKS Ingress objects.
+// Needs deployAppgw + deployAks — one routing owner per gateway.
+param deployAgic bool = false
+
+@description('Public hostname served by the gateway. Empty = www.<dnsZoneName>.')
+param appgwHostname string = ''
+
+@description('WAF_v2 capacity units (billed per hour — docs/08).')
+param appgwCapacity int = 1
+
+@description('Public DNS zone apex (fill in per environment).')
+param dnsZoneName string = 'example.com'
+
 // SKUs / sizing
 @allowed(['Standard', 'Premium'])
 param firewallSku string = 'Standard'
 param vpnGwSku string = 'VpnGw1'
+
+// IPsec pre-shared key for the S2S VPN tunnels. @secure() keeps it out of
+// deployment history and template outputs — it used to be a literal
+// 'replace-via-pipeline-${i}' committed to git, with no pipeline substitution.
+// REQUIRED when deployConnectivity = true (prod). Off in dev/uat/sandbox, so
+// an empty default keeps those envs deployable — set it in prod.bicepparam
+// via loadTextSecret() / a Key Vault reference.
+@secure()
+@description('IPsec PSK — set per env from Key Vault. Required when deployConnectivity is true.')
+param vpnSharedKey string = ''
 param vmSku string = 'Standard_D4s_v5'
 param aksNodeCount int = 3
 param aksVmSize string = 'Standard_D4s_v5'
+
+// Entra ID group granted AKS cluster-admin via AAD profile. Empty by default
+// but MUST be set per environment — with enableAzureRBAC=true and an empty
+// admin group nobody can administer the cluster (kubectl gets 403).
+@description('Entra ID object IDs of groups granted AKS cluster administrator.')
+param aksAdminGroupObjectIds array = []
 param appsvcPlanSku string = 'P1v3'
 
 @allowed(['vpn', 'expressroute'])
@@ -90,6 +127,12 @@ var envTags = union(tags, { environment: environment, region: location })
 // Azure Firewall always occupies the 4th address of its /26; '' when
 // deployFirewall=false (sandbox) so the UDR default route is omitted
 var firewallPrivateIp = deployFirewall ? cidrHost(subnets.hubFirewall, 4) : ''
+
+// Public frontend: the A record is derived from the zone + hostname so the
+// dns module never has to know about the gateway (no dns <-> appgw cycle).
+var appgwHostName = appgwHostname != '' ? appgwHostname : 'www.${dnsZoneName}'
+// record name relative to the apex ('' = apex record)
+var appgwDnsName = appgwHostName == dnsZoneName ? '' : replace(appgwHostName, '.${dnsZoneName}', '')
 
 // --- Resource groups -------------------------------------------------------
 
@@ -274,6 +317,7 @@ module connectivity 'modules/connectivity.bicep' = if (deployConnectivity && con
     gatewaySubnetId: network.outputs.gatewaySubnetId
     vpnGwSku: vpnGwSku
     onpremCidrs: onpremCidrs
+    vpnSharedKey: vpnSharedKey
   }
 }
 
@@ -288,9 +332,20 @@ module aks 'modules/aks.bicep' = if (deployAks) {
     tags: envTags
     nodeSubnetId: network.outputs.spokeSubnetIds.aksNodes
     podCidr: podOverlayCidr
+    // userDefinedRouting is only valid when a firewall provides the default route
+    deployFirewall: deployFirewall
     nodeCount: aksNodeCount
     vmSize: aksVmSize
     logAnalyticsId: monitoring.outputs.logAnalyticsId
+    // Previously never passed, so aadProfile.adminGroupObjectIDs was [] while
+    // enableAzureRBAC=true — nobody could administer the cluster and
+    // kubectl apply in the pipelines got 403.
+    adminGroupObjectIds: aksAdminGroupObjectIds
+    // AGIC (docs/03 §2): only when the gateway exists AND AGIC is the chosen
+    // routing owner — the gateway module drops its platform rules accordingly.
+    deployAgic: deployAgic
+    appgwId: appGateway.?outputs.id ?? ''
+    appgwSubnetId: network.outputs.spokeSubnetIds.appgw
   }
 }
 
@@ -357,6 +412,50 @@ module vmss 'modules/vmss.bicep' = if (deployVmss) {
   }
 }
 
+// --- Public frontend (docs/02 §6/§7) ----------------------------------------
+// The only address a customer's resolver ever learns: DNS A record -> this
+// gateway's static IP. Nothing behind it carries a public IP.
+
+module appGateway 'modules/appgateway.bicep' = if (deployAppgw) {
+  name: 'appgw-${namePrefix}'
+  scope: spokeRg
+  params: {
+    namePrefix: namePrefix
+    location: location
+    tags: envTags
+    subnetId: network.outputs.spokeSubnetIds.appgw
+    hostname: appgwHostName
+    capacity: appgwCapacity
+    // One routing owner per gateway: AGIC when enabled (it rewrites
+    // listeners, rules and certs from Ingress objects), else platform rules.
+    manageRouting: !deployAgic
+    // Rehost path: the VMSS internal LB is the backend. Empty when the vmss
+    // option is off (502 until a backend is wired).
+    backendAddresses: deployVmss ? [vmss.?outputs.ilbPrivateIp ?? ''] : []
+    backendPort: 8080
+  }
+}
+
+// hub RG: DNS lives with the other shared name services (docs/02 §6 puts
+// the DNS Private Resolver here too)
+module dns 'modules/dns.bicep' = if (deployDns) {
+  name: 'dns-${namePrefix}'
+  scope: hubRg
+  params: {
+    zoneName: dnsZoneName
+    // A record -> gateway IP. No records when the gateway is off, so the
+    // zone still deploys and can be delegated independently (docs/02 §6).
+    records: deployAppgw ? [
+      {
+        name: appgwDnsName
+        // lower before cutover so a rollback DNS flip is quick (docs/06 §4)
+        ttl: 300
+        records: [appGateway.?outputs.publicIp ?? '']
+      }
+    ] : []
+  }
+}
+
 // --- Compute identity RBAC (security RG: ACR + Key Vault live here) ---------
 // Bicep forbids cross-resource-group role assignments (BCP139), so the
 // AcrPull / Key Vault Secrets User grants move out of the compute modules
@@ -391,3 +490,8 @@ output logAnalyticsId string = monitoring.outputs.logAnalyticsId
 output apimGatewayUrl string = apim.?outputs.gatewayUrl ?? ''
 output apimApiUrl string = apim.?outputs.apiUrl ?? ''
 output apimPortalUrl string = apim.?outputs.portalUrl ?? ''
+output appgwPublicIp string = appGateway.?outputs.publicIp ?? ''
+output appgwHostname string = deployAppgw ? appgwHostName : ''
+output publicUrl string = deployAppgw ? 'https://${appgwHostName}' : ''
+output publicDnsZoneName string = deployDns ? dnsZoneName : ''
+output dnsNameServers array = dns.?outputs.nameServers ?? []

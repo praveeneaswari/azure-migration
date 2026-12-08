@@ -31,6 +31,12 @@ deploy_connectivity = false
 # API Management ON (docs/10): Consumption tier = $0 idle, per-call billing.
 deploy_apim = true
 
+# Public frontend OFF (docs/08 §2): WAF_v2 ≈ $150-200/mo standing — flip on
+# only for release-candidate test windows (with deploy_dns + the A record).
+deploy_appgw = false
+deploy_dns   = true
+deploy_agic  = false # AGIC hands the gateway to AKS Ingress (docs/03 §2)
+
 compute_options = {
   aks           = true
   containerapps = true

@@ -29,8 +29,8 @@ stage** (SonarQube, SAST, SCA, container scanning, image signing, DAST, WAF, Def
 
 | Path | What | Notes |
 |---|---|---|
-| `infra/terraform/` | Terraform for the full landing zone + all 4 compute options | `root/main.tf` wires modules behind `compute_options` flags so only chosen options deploy |
-| `infra/bicep/` | Bicep equivalent of the Terraform above | Same flags via `deployAks` / `deployContainerApps` / `deployAppService` / `deployVmss` params |
+| `infra/terraform/` | Terraform for the full landing zone + all 4 compute options | `root/main.tf` wires modules behind `compute_options` flags so only chosen options deploy; `deploy_appgw` / `deploy_dns` / `deploy_agic` gate the public frontend (docs/02 §6–§7) |
+| `infra/bicep/` | Bicep equivalent of the Terraform above | Same flags via `deployAks` / `deployContainerApps` / `deployAppService` / `deployVmss` / `deployAppgw` / `deployDns` / `deployAgic` params |
 | `pipelines/azure-devops/` | Azure DevOps YAML: Terraform, Bicep, app build→release | Includes SAST/SCA/image-scan/DAST stages with quality gates |
 | `pipelines/github-actions/` | GitHub Actions equivalents | OIDC federation to Azure, same security gates + **P5 weekend start/stop** |
 | `automation/` | Scheduled ops scripts | `nonprod-start-stop.ps1` — deallocates dev/uat AKS + VMSS on Fri, starts Mon (docs/08 §3) |

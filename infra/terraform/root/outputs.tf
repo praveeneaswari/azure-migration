@@ -62,3 +62,26 @@ output "apim_api_url" {
 output "apim_portal_url" {
   value = try(module.apim[0].portal_url, null)
 }
+
+output "appgw_public_ip" {
+  description = "Static IP the public DNS A record points at."
+  value       = try(module.appgateway[0].public_ip, null)
+}
+
+output "appgw_hostname" {
+  value = try(module.appgateway[0].hostname, null)
+}
+
+output "public_url" {
+  description = "Customer-facing URL (null when the gateway is off)."
+  value       = try("https://${module.appgateway[0].hostname}", null)
+}
+
+output "dns_zone_name" {
+  value = try(module.dns[0].zone_name, null)
+}
+
+output "dns_name_servers" {
+  description = "Delegate the domain at the registrar to these."
+  value       = try(module.dns[0].name_servers, [])
+}

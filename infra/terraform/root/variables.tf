@@ -29,6 +29,34 @@ variable "deploy_apim" {
   default     = true
 }
 
+variable "admin_group_object_ids" {
+  description = "Entra ID object IDs of groups granted AKS cluster administrator. Empty means nobody can administer the cluster once local accounts are disabled."
+  type        = list(string)
+  default     = []
+}
+
+variable "deploy_appgw" {
+  description = "Deploy Application Gateway WAF v2 — the customer-facing public frontend (docs/02 §7). OFF in sandbox/dev/uat by default (cost audit, docs/08 §2) — WAF_v2 ≈ $150-200/mo standing. ON in prod."
+  type        = bool
+  default     = true
+}
+
+variable "deploy_dns" {
+  description = "Deploy the public DNS zone + records (docs/02 §6). ~$0.90/mo per zone — OFF in sandbox only."
+  type        = bool
+  default     = true
+}
+
+variable "deploy_agic" {
+  description = "Let AGIC own the App Gateway's routing from AKS Ingress objects (docs/03 §2). Requires deploy_appgw + compute_options.aks. Default OFF: AGIC takes over listeners/rules, so the platform rules (VMSS backend, 80->443) are dropped — one routing owner per gateway."
+  type        = bool
+  default     = false
+  validation {
+    condition     = !var.deploy_agic || (var.deploy_appgw && var.compute_options.aks)
+    error_message = "deploy_agic needs deploy_appgw = true and compute_options.aks = true (AGIC binds to an existing gateway)."
+  }
+}
+
 variable "location" {
   description = "Primary Azure region (primary region for all envs; DR uses paired region)."
   type        = string
@@ -167,6 +195,26 @@ variable "apim_sku" {
 
 variable "apim_capacity" {
   description = "APIM units (ignored for Consumption). Prod runs 1 unit by default."
+  type        = number
+  default     = 1
+}
+
+# --- Public frontend (docs/02 §6/§7) --------------------------------------
+
+variable "dns_zone_name" {
+  description = "Public DNS zone apex (fill in per environment — the registrar delegates here)."
+  type        = string
+  default     = "example.com"
+}
+
+variable "appgw_hostname" {
+  description = "Public hostname served by the gateway. Null = www.<dns_zone_name>."
+  type        = string
+  default     = null
+}
+
+variable "appgw_capacity" {
+  description = "WAF_v2 capacity units (billed per hour — docs/08). 1 = smallest."
   type        = number
   default     = 1
 }

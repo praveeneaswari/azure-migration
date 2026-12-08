@@ -231,3 +231,9 @@ output "identity_principal_id" {
 output "internal_lb_id" {
   value = azurerm_lb.internal.id
 }
+
+# Private IP of the internal LB frontend — the App Gateway backend target
+# (modules/appgateway) for the rehost/VM path.
+output "ilb_private_ip" {
+  value = azurerm_lb.internal.frontend_ip_configuration[0].private_ip_address
+}

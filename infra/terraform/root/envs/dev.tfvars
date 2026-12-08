@@ -32,6 +32,13 @@ deploy_connectivity = false
 # idle, so it never trips the cost audit.
 deploy_apim = true
 
+# Public frontend OFF (docs/08 §2): WAF_v2 ≈ $150-200/mo standing. The
+# public DNS zone stays ON (~$0.90/mo) so delegation can be tested.
+deploy_appgw = false
+deploy_dns   = true
+# AGIC needs the gateway — and hands it the routing (docs/03 §2)
+deploy_agic = false
+
 # Decision deferred — all four built (docs/03). VMSS off in dev by default
 # (enable to demo the rehost path; docs/08 §2).
 compute_options = {

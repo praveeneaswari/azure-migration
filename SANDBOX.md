@@ -54,8 +54,13 @@ az account set --subscription <your-subscription-id>
 |---|---|---|
 | Azure Firewall Standard | ~$840/mo | **~$1.15/hr** |
 | S2S VPN Gateway VpnGw1 | ~$137/mo | **~$0.19/hr** |
+| Application Gateway WAF_v2 | ~$150–200/mo | **~$0.21–0.28/hr** (plus its static public IP) |
+| Public DNS zone | ~$0.90/mo | **~$0.0013/hr** — flip on with the gateway to demo delegation |
 | AKS (2× D2s_v5) | ~$70/mo | **~$0.19/hr** |
 | VMSS (2× D2s_v5) | ~$50/mo | **~$0.19/hr** |
+
+`deploy_appgw = false` **and** `deploy_dns = false` in `sandbox.tfvars` /
+`sandbox.bicepparam` — that is what keeps the standing total at **$0**.
 
 Rule of thumb: keep each demo under 4 hours ≈ **< $5 per piece**. $200 credit
 covers the always-on slice plus ~15 short demos of everything.
@@ -91,6 +96,8 @@ deploy_firewall     = true   # $1.15/hr — show Firewall policy, IDPS, UDR egre
 deploy_connectivity = true   # $0.19/hr — show VPN gateway (30–45 min to create!)
 compute_options = { aks = true, ... }            # $0.19/hr — show Kyverno + AGIC
 compute_options = { vmss = true, ... }           # $0.19/hr — show rehost path
+deploy_appgw = true                              # ~$0.25/hr — show WAF_v2 + 80→443 + /healthz
+deploy_dns   = true                              # ~$0.90/mo — show delegation + A record (docs/02 §6)
 ```
 
 When `deploy_firewall = false` the default egress route is automatically

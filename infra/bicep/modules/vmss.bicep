@@ -194,3 +194,7 @@ output vmssName string = vmss.name
 output vmssId string = vmss.id
 output identityPrincipalId string = vmssIdentity.properties.principalId
 output internalLbId string = lb.id
+
+// Private IP of the internal LB frontend — the App Gateway backend target
+// (appgateway.bicep) for the rehost/VM path.
+output ilbPrivateIp string = lb.properties.frontendIPConfigurations[0].properties.privateIPAddress

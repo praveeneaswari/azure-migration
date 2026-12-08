@@ -157,6 +157,21 @@ resource nsgAppgw 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
         }
       }
       {
+        // WAF_v2 data-path/management traffic — mandatory for gateway health.
+        // Without 65200-65535 the gateway fails provisioning/health checks.
+        name: 'allow-appgw-v2-mgmt-in'
+        properties: {
+          priority: 105
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'AzureLoadBalancer'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRanges: ['65200-65535']
+        }
+      }
+      {
         name: 'allow-lb-healthprobe-in'
         properties: {
           priority: 110
@@ -167,6 +182,22 @@ resource nsgAppgw 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           sourcePortRange: '*'
           destinationAddressPrefix: '*'
           destinationPortRanges: ['80', '443']
+        }
+      }
+      {
+        // Port 80 must be open or the 80 -> 443 redirect listener
+        // (appgateway.bicep redirect-http rule) is unreachable and HTTP
+        // clients time out instead of being redirected.
+        name: 'allow-internet-80-in'
+        properties: {
+          priority: 120
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'Internet'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '80'
         }
       }
       {
@@ -216,6 +247,36 @@ resource nsgAks 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           sourcePortRange: '*'
           destinationAddressPrefix: '*'
           destinationPortRanges: ['443', '10250', '10255']
+        }
+      }
+      {
+        // AKS control plane -> node traffic is sourced from the VNet and the
+        // API server. Without this the priority-4096 deny shadows Azure's
+        // default AllowVNetInBound and the cluster cannot be managed.
+        name: 'allow-vnet-controlplane-in'
+        properties: {
+          priority: 115
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: '*'
+          sourceAddressPrefix: 'VirtualNetwork'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '*'
+        }
+      }
+      {
+        // LoadBalancer Services probe arbitrary node ports (not just 443).
+        name: 'allow-lb-nodeport-in'
+        properties: {
+          priority: 116
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'AzureLoadBalancer'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '30000-32767'
         }
       }
       {
@@ -333,6 +394,68 @@ resource nsgMgmt 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   }
 }
 
+resource nsgWorkloads 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
+  name: 'nsg-${namePrefix}-workloads'
+  location: location
+  tags: tags
+  properties: {
+    securityRules: [
+      {
+        name: 'allow-bastion-only-in'
+        properties: {
+          priority: 100
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'AzureBastion'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRanges: ['22', '3389']
+        }
+      }
+      {
+        name: 'allow-app-ingress-in'
+        properties: {
+          priority: 120
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefixes: [subnets.spokeAppgw, subnets.spokeAksNodes, subnets.spokeCae]
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '8080'
+        }
+      }
+      {
+        name: 'deny-any-in'
+        properties: {
+          priority: 4096
+          direction: 'Inbound'
+          access: 'Deny'
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '*'
+        }
+      }
+      {
+        name: 'allow-egress-out'
+        properties: {
+          priority: 100
+          direction: 'Outbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRanges: ['53', '80', '443', '1433', '3306']
+        }
+      }
+    ]
+  }
+}
+
 // --- Peering (hub <-> spoke, gateway transit) ------------------------------
 
 resource hubToSpokePeering 'Microsoft.Network/virtualNetworks/virtualNetworkPeerings@2024-05-01' = {
@@ -425,6 +548,53 @@ resource workloadsRtAssoc 'Microsoft.Network/virtualNetworks/subnets/routeTables
   name: '${workloadsSubnet.name}/${egressRt.name}'
   properties: {
     routeTable: { id: egressRt.id }
+  }
+}
+
+// --- NSG associations ------------------------------------------------------
+// Without these the NSGs above are inert: declaring an NSG does NOT apply it
+// to a subnet. Terraform does this in modules/network/main.tf:460-488.
+
+resource appgwNsgAssoc 'Microsoft.Network/virtualNetworks/subnets/networkSecurityGroups@2024-05-01' = {
+  name: '${appgwSubnet.name}/${nsgAppgw.name}'
+  properties: {
+    networkSecurityGroup: { id: nsgAppgw.id }
+  }
+}
+
+resource aksNsgAssoc 'Microsoft.Network/virtualNetworks/subnets/networkSecurityGroups@2024-05-01' = {
+  name: '${aksSubnet.name}/${nsgAks.name}'
+  properties: {
+    networkSecurityGroup: { id: nsgAks.id }
+  }
+}
+
+resource dataNsgAssoc 'Microsoft.Network/virtualNetworks/subnets/networkSecurityGroups@2024-05-01' = {
+  name: '${dataSubnet.name}/${nsgData.name}'
+  properties: {
+    networkSecurityGroup: { id: nsgData.id }
+  }
+}
+
+resource mgmtNsgAssoc 'Microsoft.Network/virtualNetworks/subnets/networkSecurityGroups@2024-05-01' = {
+  name: '${mgmtSubnet.name}/${nsgMgmt.name}'
+  properties: {
+    networkSecurityGroup: { id: nsgMgmt.id }
+  }
+}
+
+resource workloadsNsgAssoc 'Microsoft.Network/virtualNetworks/subnets/networkSecurityGroups@2024-05-01' = {
+  name: '${workloadsSubnet.name}/${nsgWorkloads.name}'
+  properties: {
+    networkSecurityGroup: { id: nsgWorkloads.id }
+  }
+}
+
+// shared-servers uses the mgmt NSG (Bastion-only ingress), matching Terraform.
+resource sharedNsgAssoc 'Microsoft.Network/virtualNetworks/subnets/networkSecurityGroups@2024-05-01' = {
+  name: '${hubSharedSubnet.name}/${nsgMgmt.name}'
+  properties: {
+    networkSecurityGroup: { id: nsgMgmt.id }
   }
 }
 

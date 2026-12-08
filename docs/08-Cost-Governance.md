@@ -33,6 +33,7 @@ removing anything from the design: every piece stays one IaC flag away.
 | 3 | VMSS rehost stack deployed in dev although the decision is deferred | `compute_options.vmss = true` | `false` in dev (uat keeps it for rehost validation) | ~$50/mo + disk |
 | 4 | All 10 paid Defender plans billed in dev | `defender_plans` default all `true` | dev = free **Cloud Posture only** (Secure Score + policy stay on); uat/prod keep every plan | est. ~$30–60/mo |
 | 5 | Non-prod compute burning all weekend | no schedule | **P5 weekend schedule** — stop Fri 20:00 SGT, start Mon 08:00 SGT (§3) | AKS/VMSS × 2 days/week |
+| 6 | Public frontend added **post-audit** (App Gateway WAF_v2 + public DNS zone, docs/02 §6/§7) | — | `deploy_appgw = false` in **dev/uat/sandbox** (`deploy_dns = false` in sandbox too); ON only in prod | WAF_v2 **~$150–200/mo** and zone **~$0.90/mo** are never standing cost outside prod |
 
 **Deliberately NOT changed (justified cost):**
 
@@ -45,6 +46,7 @@ removing anything from the design: every piece stays one IaC flag away.
 | Log Analytics / App Insights | within the free 5 GB/mo at this scale |
 | ACA in all envs | scales to zero — costs ~$1–3/mo only |
 | APIM (added post-audit) | **Consumption tier = $0 idle** (per-call billing) in dev/uat/sandbox; prod runs Standard deliberately (SLA + static egress IPs) — see docs/10 §4 |
+| App Gateway WAF_v2 in **prod** (added post-audit) | it *is* the customer-facing edge (docs/02 §7) — ~$150–200/mo standing, budgeted as prod run-rate. Dev/uat/sandbox pay nothing: `deploy_appgw = false`. Public DNS zone **$0.90/mo** stays on in dev/uat (delegation testable), off in sandbox |
 
 **How to enable a piece briefly (dev/uat):** flip the flag in **both**
 `envs/<env>.tfvars` and `envs/<env>.bicepparam` (keep the two IaC tracks in
@@ -61,6 +63,7 @@ parity), apply, demo/test, flip back, apply. Same pattern as SANDBOX.md §5.
 | **Container Apps** | nothing — already scale-to-zero | — |
 | **App Service plan** | **cannot be stopped** — the plan bills even with all apps stopped (only Free-SKU downscale, plan deletion, or the plan SKU itself stops billing) | reported by the script; keep `B1v3` (~$13) or set `compute_options.appservice = false` |
 | **Azure Firewall / VPN gateway** | **cannot be stopped** while provisioned — billing is hourly from provisioning | already off in dev/uat (§2); toggle flags for windows |
+| **Application Gateway WAF_v2 / public DNS zone** | **cannot be stopped** — WAF_v2 bills hourly from provisioning (~$150–200/mo), zone bills monthly (~$0.90) | already off outside prod (§2); `deploy_appgw` / `deploy_dns` flags for demo windows |
 | **Bastion / public IPs / Gateways** | billed while provisioned | not deployed by default in non-prod |
 
 ### How it runs

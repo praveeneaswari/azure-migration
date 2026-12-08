@@ -51,10 +51,32 @@ deploy_connectivity = false
 # the gateway demo costs nothing while it waits for traffic.
 deploy_apim = true
 
+# Public frontend OFF — WAF_v2 ≈ $150-200/mo and a DNS zone ≈ $0.90/mo;
+# SANDBOX.md promises $0 standing cost. Flip both on for a short demo.
+deploy_appgw = false
+deploy_dns   = false
+deploy_agic  = false
+
 firewall_sku      = "Standard"
 vpn_gw_sku        = "VpnGw1"
 connectivity_mode = "vpn"
 onprem_asn        = 65001
+
+# SANDBOX.md promises Defender FREE tier. Without this override every paid
+# plan defaulted to true (~$30-60/mo standing), breaking the free-tier
+# contract. Cloud Posture is the only free plan.
+defender_plans = {
+  virtual_machines   = false
+  containers         = false
+  app_services       = false
+  storage_accounts   = false
+  key_vaults         = false
+  sql_servers        = false
+  kubernetes_service = false
+  container_registry = false
+  dns                = false
+  cloud_posture      = true
+}
 
 # Smallest sensible sizes
 vm_sku          = "Standard_D2s_v5"
