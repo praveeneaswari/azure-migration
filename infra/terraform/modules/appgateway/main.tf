@@ -14,6 +14,15 @@
 #                          (deploy_agic at the root — docs/03)
 # ---------------------------------------------------------------------------
 
+terraform {
+  required_providers {
+    time = {
+      source  = "hashicorp/time"
+      version = "~> 0.12"
+    }
+  }
+}
+
 variable "name_prefix" { type = string }
 variable "location" { type = string }
 variable "rg_name" { type = string }
@@ -25,6 +34,13 @@ variable "hostname" {
   type        = string
   default     = "www.example.com"
   description = "Public hostname served by the 443 listener (CN of the TLS cert)."
+}
+
+resource "time_sleep" "kv_secrets_user" {
+  create_duration = "60s"
+  triggers = {
+    role_assignment_id = azurerm_role_assignment.kv_secrets_user.id
+  }
 }
 
 variable "capacity" {
@@ -39,10 +55,36 @@ variable "backend_addresses" {
   description = "Private IPs behind the gateway (e.g. VMSS internal LB). Empty = 502 until wired."
 }
 
+variable "backend_fqdns" {
+  type        = list(string)
+  default     = []
+  description = "Backend hostnames, such as an App Service default hostname."
+}
+
 variable "backend_port" {
   type        = number
   default     = 80
-  description = "Backend service port (8080 for the VMSS internal LB)."
+  description = "Backend service port."
+}
+
+variable "backend_protocol" {
+  type    = string
+  default = "Http"
+}
+
+variable "pick_host_name_from_backend_address" {
+  type    = bool
+  default = false
+}
+
+variable "probe_host" {
+  type    = string
+  default = ""
+}
+
+variable "probe_protocol" {
+  type    = string
+  default = "Http"
 }
 
 variable "manage_routing" {
@@ -70,11 +112,13 @@ resource "azurerm_public_ip" "gw" {
 # is ready the day the platform rules take the gateway back.
 
 resource "azurerm_key_vault" "tls" {
-  name                = "kv-${var.name_prefix}-appgw" # 3-24 alnum
-  location            = var.location
-  resource_group_name = var.rg_name
-  tenant_id           = data.azurerm_client_config.current.tenant_id
-  sku_name            = "standard"
+  name                       = "kv-${var.name_prefix}-appgw" # 3-24 alnum
+  location                   = var.location
+  resource_group_name        = var.rg_name
+  tenant_id                  = data.azurerm_client_config.current.tenant_id
+  sku_name                   = "standard"
+  purge_protection_enabled   = true
+  soft_delete_retention_days = 7
 
   rbac_authorization_enabled = true # azurerm 4.x (was enable_rbac_authorization)
   tags                       = var.tags
@@ -108,7 +152,7 @@ resource "azurerm_key_vault_certificate" "tls" {
     }
 
     x509_certificate_properties {
-      subject            = "CN=${var.hostname}"
+      subject            = "CN=${var.hostname != "" ? var.hostname : "localhost"}"
       key_usage          = ["digitalSignature", "keyEncipherment"]
       validity_in_months = 12
     }
@@ -124,7 +168,7 @@ resource "azurerm_key_vault_certificate" "tls" {
   }
 
   # cert create is a data-plane op on an RBAC vault — role first
-  depends_on = [azurerm_role_assignment.kv_certificates_officer]
+  depends_on = [time_sleep.kv_certificates_officer]
 }
 
 # Same pattern as modules/security: the deploying identity needs a data-plane
@@ -134,6 +178,13 @@ resource "azurerm_role_assignment" "kv_certificates_officer" {
   scope                = azurerm_key_vault.tls.id
   role_definition_name = "Key Vault Certificates Officer"
   principal_id         = data.azurerm_client_config.current.object_id
+}
+
+resource "time_sleep" "kv_certificates_officer" {
+  create_duration = "60s"
+  triggers = {
+    role_assignment_id = azurerm_role_assignment.kv_certificates_officer.id
+  }
 }
 
 # App Gateway reads the cert secret at gateway-create time — this role must
@@ -211,9 +262,9 @@ resource "azurerm_application_gateway" "gw" {
     for_each = var.manage_routing ? [1] : []
     content {
       name     = "health"
-      host     = var.hostname
+      host     = var.probe_host != "" ? var.probe_host : var.hostname
       path     = "/healthz"
-      protocol = "Http"
+      protocol = var.probe_protocol
       interval = 30
       timeout  = 30
       # default healthy statuses = 200-399
@@ -226,18 +277,20 @@ resource "azurerm_application_gateway" "gw" {
     content {
       name         = "default"
       ip_addresses = var.backend_addresses
+      fqdns        = var.backend_fqdns
     }
   }
 
   dynamic "backend_http_settings" {
     for_each = var.manage_routing ? [1] : []
     content {
-      name                  = "default"
-      port                  = var.backend_port
-      protocol              = "Http"
-      cookie_based_affinity = "Disabled"
-      request_timeout       = 30
-      probe_name            = "health"
+      name                                = "default"
+      port                                = var.backend_port
+      protocol                            = var.backend_protocol
+      pick_host_name_from_backend_address = var.pick_host_name_from_backend_address
+      cookie_based_affinity               = "Disabled"
+      request_timeout                     = 30
+      probe_name                          = "health"
     }
   }
 
@@ -259,8 +312,8 @@ resource "azurerm_application_gateway" "gw" {
       frontend_ip_configuration_name = "public"
       frontend_port_name             = "https"
       protocol                       = "Https"
-      host_name                      = var.hostname
-      require_sni                    = true
+      host_name                      = var.hostname != "" ? var.hostname : null
+      require_sni                    = var.hostname != ""
       ssl_certificate_name           = "tls"
     }
   }
@@ -270,7 +323,7 @@ resource "azurerm_application_gateway" "gw" {
     content {
       name                 = "to-https"
       redirect_type        = "Permanent"
-      target_url           = "https://${var.hostname}"
+      target_url           = var.hostname != "" ? "https://${var.hostname}" : "https://${azurerm_public_ip.gw.ip_address}"
       include_path         = true
       include_query_string = true
     }
@@ -300,7 +353,7 @@ resource "azurerm_application_gateway" "gw" {
   }
 
   # the gateway fetches the KV secret while provisioning — role first
-  depends_on = [azurerm_role_assignment.kv_secrets_user]
+  depends_on = [time_sleep.kv_secrets_user]
 }
 
 # --- Outputs ------------------------------------------------------------------

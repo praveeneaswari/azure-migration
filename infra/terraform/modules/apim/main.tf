@@ -98,7 +98,7 @@ resource "azurerm_api_management" "main" {
   resource_group_name = var.rg_name
   publisher_name      = var.publisher_name
   publisher_email     = var.publisher_email
-  sku_name            = "${var.sku}:${local.capacity}"
+  sku_name            = "${var.sku}_${local.capacity}"
   tags                = var.tags
 }
 

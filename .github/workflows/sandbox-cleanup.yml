@@ -1,0 +1,83 @@
+name: Sandbox expiration cleanup
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: sandbox-expiration-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: sandbox-destroy
+    timeout-minutes: 60
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Initialize Terraform
+        run: |
+          terraform -chdir=infra/terraform/root init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=sandbox/landing-zone.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+
+      - name: Check sandbox expiration
+        id: expiration
+        shell: bash
+        run: |
+          state="$(terraform -chdir=infra/terraform/root state list)"
+          if [[ -z "$state" ]]; then
+            echo "expired=false" >> "$GITHUB_OUTPUT"
+            echo "No deployed sandbox state; nothing to clean up."
+            exit 0
+          fi
+
+          expires_at="$(terraform -chdir=infra/terraform/root output -raw sandbox_expires_at)"
+          expires_epoch="$(date -u --date="$expires_at" +%s)"
+          now_epoch="$(date -u +%s)"
+          if (( now_epoch >= expires_epoch )); then
+            echo "expired=true" >> "$GITHUB_OUTPUT"
+            echo "Sandbox expired at $expires_at."
+          else
+            echo "expired=false" >> "$GITHUB_OUTPUT"
+            echo "Sandbox expires at $expires_at."
+          fi
+
+      - name: Plan sandbox destruction
+        if: steps.expiration.outputs.expired == 'true'
+        run: |
+          terraform -chdir=infra/terraform/root plan -destroy -input=false \
+            -var-file=envs/sandbox.tfvars \
+            -out=destroy-plan
+          terraform -chdir=infra/terraform/root show -no-color destroy-plan
+
+      - name: Destroy expired sandbox
+        if: steps.expiration.outputs.expired == 'true'
+        run: terraform -chdir=infra/terraform/root apply -input=false -auto-approve destroy-plan

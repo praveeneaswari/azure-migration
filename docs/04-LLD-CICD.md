@@ -1,6 +1,6 @@
 # 04 — Low-Level Design: CI/CD Pipelines
 
-**Scope:** repository layout, branching, environments, the five pipelines, secrets, quality
+**Scope:** repository layout, branching, environments, pipelines, secrets, quality
 gates, GitOps, rollback. Security gates are listed here; the full tool matrix lives in
 [05-Security-by-Design.md](05-Security-by-Design.md).
 
@@ -11,8 +11,8 @@ gates, GitOps, rollback. Security gates are listed here; the full tool matrix li
 ```
 azure-migration/                  # this repo (platform)
 ├── infra/terraform/              # landing zone + compute modules
-├── infra/bicep/                  # same in Bicep
 ├── pipelines/                    # pipeline YAML (both platforms)
+├── .github/workflows/            # GitHub Actions
 ├── security/                     # security-as-code configs
 └── sample-app/                   # reference microservice
 
@@ -47,13 +47,13 @@ Implemented as Azure DevOps **Environments** (approvals/checks) and GitHub **Env
 | # | Pipeline | File (AzDO / GitHub) | Trigger | Gates (stop the release if…) |
 |---|---|---|---|---|
 | P1 | **Terraform platform** | `terraform-infra.yml` / `infra-terraform.yml` | PR + merge to main | fmt, tflint, **Checkov**, **Trivy config**, OPA plan policy, plan review, env approval |
-| P2 | **Bicep platform** | `bicep-infra.yml` | PR + merge | `bicep lint`, **Checkov (ARM)**, what-if review, env approval |
-| P3 | **App build → release** | `app-build-release.yml` / `app-pipeline.yml` | PR + tag | see §4 |
-| P4 | **Nightly security** | (inside P1/P3 schedules) | nightly | rescan images for new CVEs, weekly full DAST, SonarQube nightly |
-| P5 | **Non-prod weekend schedule** | `nonprod-schedule.yml` | Fri 12:00 UTC / Mon 00:00 UTC + manual | stop → `az aks stop` + `az vmss deallocate` (dev, uat); start reverses — docs/08 §3 |
-| P5 | **Break-glass** | manual runbook | incident | audited, time-boxed, auto-reverts |
+| P2 | **App build → release** | `app-build-release.yml` / `app-pipeline.yml` | PR + tag | see §4 |
+| P3 | **Nightly security** | (inside P1/P2 schedules) | nightly | rescan images for new CVEs, weekly full DAST, SonarQube nightly |
+| P4 | **Non-prod weekend schedule** | `pipelines/github-actions/nonprod-schedule.yml` | Fri 12:00 UTC / Mon 00:00 UTC + manual | stop → `az aks stop` + `az vmss deallocate` (dev, uat); start reverses — docs/08 §3 |
+| P5 | **Sandbox AKS CI/CD** | `.github/workflows/aks-cicd.yml` | PR + push to main + manual | unit tests, Trivy image scan, OIDC ACR push, digest-pinned private-cluster rollout |
+| P6 | **Break-glass** | manual runbook | incident | audited, time-boxed, auto-reverts |
 
-## 4. App pipeline (P3) — stage by stage
+## 4. App pipeline (P2) — stage by stage
 
 ```mermaid
 flowchart LR
@@ -80,7 +80,7 @@ flowchart LR
 `target` input (`aks` | `aca` | `appservice` | `vmss`) selects the deploy steps — the same
 pipeline serves all four compute options (see doc 03 §7).
 
-## 5. Platform pipelines (P1/P2)
+## 5. Platform pipeline (P1)
 
 **Terraform (P1):**
 
@@ -91,10 +91,6 @@ pipeline serves all four compute options (see doc 03 §7).
 | plan (PR) | `terraform plan -var-file=<env>` → OPA/Conftest policy tests → plan posted as PR comment + artifact |
 | apply (merge) | download reviewed plan artifact → `terraform apply` → env approval (dev auto, uat/prod gated) |
 
-**Bicep (P2):** `bicep lint` + `bicep build` → Checkov on ARM JSON → `az deployment what-if`
-posted to PR → gated deploy. Bicep and Terraform deploy the *same* module set; teams pick one
-language per environment (documented choice, not both at once on the same resources).
-
 ## 6. Secrets & identity
 
 | Secret type | Where it lives | How pipelines get it |
@@ -103,10 +99,58 @@ language per environment (documented choice, not both at once on the same resour
 | App secrets (DB strings, API keys) | **Key Vault** | pipeline reads at deploy via OIDC + `@Microsoft.KeyVault()` references in app config |
 | VPN shared key, TLS keys | Key Vault | Terraform `azurerm_key_vault_secret` data source, sensitive variable |
 | SonarQube token, registry creds (if ever) | Variable group / GitHub Secrets, scoped to pipeline | never in code; gitleaks guards against commits |
-| Cluster kubeconfig | short-lived `az aks get-credentials` per run | CI identity has `Azure Kubernetes Service Cluster User Role` only |
+| Cluster deployment access | short-lived kubeconfig for VNet-reachable clusters; sandbox uses `az aks command invoke` | sandbox uses the existing OIDC identity and its resource-group `Contributor` permission; use an in-VNet runner for long-lived production automation |
 
-Rules: no long-lived service-principal secrets anywhere; every pipeline identity is
-least-privilege (separate identities per pipeline); gitleaks runs pre-commit **and** in CI.
+Rules: no long-lived service-principal secrets anywhere; scope each pipeline
+identity to its workload and environment, and prefer separate identities per
+pipeline. The temporary sandbox exception and its constrained role delegation
+are documented below. Gitleaks runs pre-commit **and** in CI.
+
+### 6.1 Temporary Terraform sandbox
+
+The active workflow at `.github/workflows/sandbox.yml` is a manual, `main`-only
+Terraform deployment for the Free Trial sandbox. It creates a saved plan first;
+`confirm_changes=true` applies that exact reviewed plan after the `sandbox`
+environment approval, builds the sample app, updates Container Apps to the
+commit image (App Service is disabled in this sandbox because Malaysia West
+has no available B1 capacity), and checks `/healthz` over
+trusted HTTPS from the Container Apps platform hostname. A separate job
+destroys the sandbox after three hours, with an independent scheduled cleanup
+as a fallback if the deployment run is cancelled. Immediate destroy is also
+available through `operation=destroy`.
+
+The separate `.github/workflows/aks-cicd.yml` tests and scans the sample app
+on pull requests, then builds, pushes, and deploys a digest-pinned image on
+`main`. It reaches the private AKS API through `az aks command invoke` and
+exposes only a cluster-internal `ClusterIP` service. Microsoft documents
+command invoke as unsuitable for production automation; use a runner inside
+the VNet for a long-lived pipeline. This sandbox pipeline shares the existing
+Terraform OIDC identity, whose Contributor and RBAC Administrator roles are
+scoped to the sandbox resource groups. The RBAC Administrator assignments use
+Azure ABAC conditions to allow only role definitions used by this Terraform
+stack, and to allow the RBAC Administrator role only when assigned back to the
+same GitHub service principal.
+
+Bootstrap the GitHub OIDC identity and Azure Storage state account with
+`infra/terraform/github-oidc`. The workflow requires repository variables
+`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`,
+`TF_STATE_RESOURCE_GROUP`, and `TF_STATE_STORAGE_ACCOUNT`. Configure GitHub
+Environments `sandbox-plan` (main-only, no reviewer), `sandbox` (main-only,
+required reviewer), and `sandbox-destroy` (main-only, no reviewer gate). Keep
+the bootstrap state account and OIDC identity until no Terraform state needs
+them.
+
+The interactive bootstrap principal creates the sandbox resource groups,
+subscription budget, and custom policy definitions, then grants the GitHub OIDC
+identity permissions only on the four sandbox resource groups and remote-state
+storage. The workflow identity has Contributor and Role Based Access Control
+Administrator on those resource groups, plus Resource Policy Contributor only
+on the spoke group; the administrator role is constrained by an Azure ABAC
+condition and cannot be delegated to other principals. It has no
+subscription-wide deployment role. Protect
+`main`, review workflow changes, and use the identity only for the sandbox.
+The Terraform $150 budget sends notifications only—it is not a spending cap.
+Keep the Azure Free Trial spending limit enabled and verify it before applying.
 
 ## 7. GitOps (optional, recommended for AKS)
 
@@ -122,7 +166,7 @@ There are three rollback planes: **app release** (automatic, in-pipeline),
 Every prod deploy leaves an immutable trail: git SHA → image digest → pipeline run →
 approval record — the run log doubles as the audit evidence.
 
-### 8.1 App release — automatic in P3
+### 8.1 App release — automatic in P2
 
 The prod stage of `app-pipeline.yml` / `app-build-release.yml` runs
 **capture → deploy → health window (12 × 10 s `/healthz`) → auto-rollback**, per `target`:
@@ -156,21 +200,21 @@ vmss:       az vmss update -g <rg> -n vmss-<env>-app --set virtualMachineProfile
             az vmss reimage -g <rg> -n vmss-<env>-app --instance-ids "*"
 ```
 
-### 8.2 Platform / IaC (P1/P2) — re-apply the previous git SHA
+### 8.2 Platform / IaC (P1) — re-apply the previous git SHA
 
-Terraform/Bicep state holds the *current* world, so applying an older SHA makes the
+Terraform state holds the *current* world, so applying an older SHA makes the
 plan compute the reverse diff — rollback is an ordinary reviewed change:
 
 - **GitHub:** Actions → P1 → *Run workflow* → *Use workflow from* = previous tag/SHA
   (then the same plan review + env approval as any apply).
-- **Azure DevOps:** queue `terraform-infra.yml` / `bicep-infra.yml` with
+- **Azure DevOps:** queue `terraform-infra.yml` with
   *Specific commit*; the reviewed plan artifact from the original run is retained
   for diff comparison.
 - Never edit state by hand; never `terraform destroy` to "roll back".
 
 ### 8.3 APIM config (docs/10)
 
-Policies, APIs and named values are 100% IaC → same previous-SHA re-apply via P1/P2.
+Policies, APIs and named values are 100% IaC → same previous-SHA re-apply via P1.
 Ad-hoc portal edits (break-glass) are reverted with the portal's
 **API → Revisions → Revert to this revision**, or simply re-apply the last SHA.
 

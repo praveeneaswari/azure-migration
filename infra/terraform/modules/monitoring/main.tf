@@ -17,6 +17,7 @@ resource "azurerm_log_analytics_workspace" "main" {
   resource_group_name = var.rg_name
   sku                 = "PerGB2018"
   retention_in_days   = 90
+  daily_quota_gb      = 1
   tags                = var.tags
 }
 
@@ -41,11 +42,6 @@ resource "azurerm_monitor_action_group" "platform" {
     email_address = "platform-oncall@example.com" # fill in
   }
 
-  sms_receiver {
-    name         = "platform-oncall-sms"
-    country_code = "60"       # Malaysia
-    phone_number = "12345678" # fill in
-  }
 }
 
 # --- Default alerts (docs/01 §11 metrics) ---------------------------------
@@ -62,15 +58,28 @@ variable "subscription_id" {
   default = ""
 }
 
+variable "firewall_alert_enabled" {
+  type    = bool
+  default = true
+}
+
+variable "vpn_alert_enabled" {
+  type    = bool
+  default = true
+}
+
 resource "azurerm_monitor_metric_alert" "firewall_health" {
-  name                = "alert-${var.name_prefix}-firewall-health"
-  resource_group_name = var.rg_name
-  scopes              = var.alert_scopes
-  description         = "Azure Firewall health probe failure"
-  severity            = 1
-  frequency           = "PT1M"
-  window_size         = "PT5M"
-  tags                = var.tags
+  count                    = var.firewall_alert_enabled ? 1 : 0
+  name                     = "alert-${var.name_prefix}-firewall-health"
+  resource_group_name      = var.rg_name
+  scopes                   = var.alert_scopes
+  target_resource_type     = "Microsoft.Network/azureFirewalls"
+  target_resource_location = var.location
+  description              = "Azure Firewall health probe failure"
+  severity                 = 1
+  frequency                = "PT1M"
+  window_size              = "PT5M"
+  tags                     = var.tags
 
   criteria {
     metric_namespace = "Microsoft.Network/azureFirewalls"
@@ -86,14 +95,17 @@ resource "azurerm_monitor_metric_alert" "firewall_health" {
 }
 
 resource "azurerm_monitor_metric_alert" "vpn_tunnel_down" {
-  name                = "alert-${var.name_prefix}-vpn-tunnel-down"
-  resource_group_name = var.rg_name
-  scopes              = var.alert_scopes
-  description         = "S2S VPN tunnel down > 5 min"
-  severity            = 2
-  frequency           = "PT1M"
-  window_size         = "PT5M"
-  tags                = var.tags
+  count                    = var.vpn_alert_enabled ? 1 : 0
+  name                     = "alert-${var.name_prefix}-vpn-tunnel-down"
+  resource_group_name      = var.rg_name
+  scopes                   = var.alert_scopes
+  target_resource_type     = "Microsoft.Network/virtualNetworkGateways"
+  target_resource_location = var.location
+  description              = "S2S VPN tunnel down > 5 min"
+  severity                 = 2
+  frequency                = "PT1M"
+  window_size              = "PT5M"
+  tags                     = var.tags
 
   criteria {
     metric_namespace = "Microsoft.Network/virtualNetworkGateways"
@@ -136,6 +148,7 @@ resource "azurerm_network_watcher" "main" {
 }
 
 resource "azurerm_network_watcher_flow_log" "spoke" {
+  count                = var.spoke_nsg_id != null && var.flow_log_storage_id != null ? 1 : 0
   name                 = "nsgflow-${var.name_prefix}-spoke"
   network_watcher_name = azurerm_network_watcher.main.name
   resource_group_name  = var.rg_name

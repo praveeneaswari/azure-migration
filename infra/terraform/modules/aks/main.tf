@@ -35,6 +35,11 @@ variable "acr_id" { type = string }
 variable "key_vault_id" { type = string }
 variable "log_analytics_id" { type = string }
 variable "aad_tenant_id" { type = string }
+variable "admin_principal_object_id" { type = string }
+variable "sandbox" {
+  type    = bool
+  default = false
+}
 
 variable "admin_group_object_ids" {
   description = "Entra ID group IDs allowed cluster-admin (PIM-managed group)."
@@ -73,7 +78,14 @@ resource "azurerm_kubernetes_cluster" "main" {
   resource_group_name = var.rg_name
   dns_prefix          = var.name_prefix
   kubernetes_version  = null # let platform pick latest supported
-  tags                = var.tags
+  sku_tier            = var.sandbox ? "Free" : null
+  # Keep the sandbox API private; manage it with Azure-authenticated run command.
+  private_cluster_enabled             = var.sandbox
+  private_dns_zone_id                 = var.sandbox ? "System" : null
+  private_cluster_public_fqdn_enabled = var.sandbox ? false : null
+  run_command_enabled                 = var.sandbox
+  azure_policy_enabled                = var.sandbox
+  tags                                = var.tags
 
   # azurerm 4.x
   role_based_access_control_enabled = true
@@ -88,6 +100,7 @@ resource "azurerm_kubernetes_cluster" "main" {
   network_profile {
     network_plugin      = "azure"
     network_plugin_mode = "overlay" # docs/03 Option A
+    network_data_plane  = "cilium"
     pod_cidr            = var.pod_cidr
     network_policy      = "cilium"
     # userDefinedRouting needs a firewall-supplied default route; dev/uat/sandbox
@@ -111,17 +124,26 @@ resource "azurerm_kubernetes_cluster" "main" {
 
   # azurerm 4.x: the system pool MUST live in default_node_pool (min 1 block)
   default_node_pool {
-    name                 = "system"
-    vm_size              = var.vm_size
-    vnet_subnet_id       = var.node_subnet_id
-    zones                = ["1", "2", "3"]
-    node_count           = var.node_count
-    auto_scaling_enabled = true # azurerm 4.x rename (was enable_auto_scaling)
-    min_count            = 2
-    max_count            = 5
-    os_disk_size_gb      = 128
-    os_disk_type         = "Ephemeral"
-    tags                 = var.tags
+    name           = "system"
+    vm_size        = var.vm_size
+    vnet_subnet_id = var.node_subnet_id
+    # Two fixed nodes fit the sandbox's four-vCPU Dsv5 quota; no user pool is created.
+    zones                   = var.sandbox ? ["1", "3"] : ["1", "2", "3"]
+    node_count              = var.node_count
+    auto_scaling_enabled    = !var.sandbox
+    min_count               = var.sandbox ? null : 2
+    max_count               = var.sandbox ? null : 5
+    max_pods                = var.sandbox ? 50 : null
+    host_encryption_enabled = var.sandbox
+    os_disk_size_gb         = var.sandbox ? 64 : 128
+    os_disk_type            = var.sandbox ? "Managed" : "Ephemeral"
+    tags                    = var.tags
+
+    upgrade_settings {
+      max_surge                     = "10%"
+      drain_timeout_in_minutes      = 0
+      node_soak_duration_in_minutes = 0
+    }
 
     node_labels = {
       "node-type" = "system"
@@ -159,11 +181,18 @@ resource "azurerm_kubernetes_cluster" "main" {
   }
 }
 
+resource "azurerm_role_assignment" "cluster_admin" {
+  scope                = azurerm_kubernetes_cluster.main.id
+  role_definition_name = "Azure Kubernetes Service RBAC Cluster Admin"
+  principal_id         = var.admin_principal_object_id
+}
+
 # --- System node pool lives in default_node_pool (azurerm 4.x, see above) ---
 
 # --- User pool (template — clone per workload team) ------------------------
 
 resource "azurerm_kubernetes_cluster_node_pool" "user" {
+  count                 = var.sandbox ? 0 : 1
   name                  = "user01"
   kubernetes_cluster_id = azurerm_kubernetes_cluster.main.id
   vm_size               = var.vm_size

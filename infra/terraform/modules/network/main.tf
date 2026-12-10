@@ -37,6 +37,12 @@ variable "firewall_private_ip" {
   default     = null
 }
 
+variable "appservice_enabled" {
+  description = "Include the subnet join action required for App Service VNet integration."
+  type        = bool
+  default     = true
+}
+
 # --- VNets ----------------------------------------------------------------
 
 resource "azurerm_virtual_network" "hub" {
@@ -92,6 +98,7 @@ resource "azurerm_subnet" "appgw" {
   resource_group_name  = var.rg_spoke_name
   virtual_network_name = azurerm_virtual_network.spoke.name
   address_prefixes     = [var.subnets.spoke_appgw]
+  service_endpoints    = ["Microsoft.Web"]
 }
 
 resource "azurerm_subnet" "aks_nodes" {
@@ -128,9 +135,11 @@ resource "azurerm_subnet" "appsvc" {
     name = "appsvc-delegation"
     service_delegation {
       name = "Microsoft.Web/serverFarms"
-      actions = [
+      actions = var.appservice_enabled ? [
         "Microsoft.Network/virtualNetworks/subnets/action",
         "Microsoft.Network/virtualNetworks/subnets/join/action",
+        ] : [
+        "Microsoft.Network/virtualNetworks/subnets/action",
       ]
     }
   }
@@ -412,7 +421,7 @@ resource "azurerm_network_security_group" "mgmt" {
     protocol                   = "Tcp"
     source_port_range          = "*"
     destination_port_ranges    = ["22", "3389"]
-    source_address_prefix      = "AzureBastion"
+    source_address_prefix      = var.subnets.hub_bastion
     destination_address_prefix = "*"
   }
   security_rule {
@@ -465,7 +474,7 @@ resource "azurerm_network_security_group" "workloads" {
     protocol                   = "Tcp"
     source_port_range          = "*"
     destination_port_ranges    = ["22", "3389"]
-    source_address_prefix      = "AzureBastion"
+    source_address_prefix      = var.subnets.hub_bastion
     destination_address_prefix = "*"
   }
   security_rule {

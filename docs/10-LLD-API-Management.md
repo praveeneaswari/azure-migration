@@ -6,8 +6,7 @@
 
 **Verdict:** teams arriving from AWS look for API Gateway and find **Azure API
 Management (APIM)** — same job (front door, throttling, usage plans, auth,
-observability), different pricing model. This package deploys it in **both
-IaC languages** (`infra/terraform/modules/apim/` + `infra/bicep/modules/apim.bicep`),
+observability), different pricing model. This package deploys it with Terraform (`infra/terraform/modules/apim/`),
 default **ON** in every environment because the **Consumption tier costs $0
 while idle** — it bills per call, so an idle gateway never trips the docs/08
 cost audit. Prod runs **Standard** for the 99.9% SLA and exclusive static
@@ -60,12 +59,11 @@ IP list* for its access-restriction rule.
 
 Files:
 
-| Language | Module | Root wiring |
-|---|---|---|
-| Terraform | `infra/terraform/modules/apim/main.tf` | `deploy_apim`, `apim_sku`, `apim_capacity` in `root/{main,variables,outputs}.tf` |
-| Bicep | `infra/bicep/modules/apim.bicep` | `deployApim`, `apimSku`, `apimCapacity` in `main.bicep` |
+| Module | Root wiring |
+|---|---|
+| `infra/terraform/modules/apim/main.tf` | `deploy_apim`, `apim_sku`, `apim_capacity` in `root/{main,variables,outputs}.tf` |
 
-Both ship: gateway, named value, API + 2 operations, `starter` product +
+The module ships: gateway, named value, API + 2 operations, `starter` product +
 product/API association, API policy (throttle, CORS, backend rewrite, JWT
 sample), App Insights logger + API diagnostic, `GatewayLogs` → Log Analytics,
 outputs (`apim_gateway_url`, `apim_api_url`, `apim_portal_url`).
@@ -172,13 +170,12 @@ behind CloudFront/WAF.
 ## 8. Rollout checklist
 
 1. `deploy_apim = true` (already default in all four envs) and pick the tier
-   per §4 — prod `apim_sku = "Standard"` is pre-set in both `prod.tfvars` and
-   `prod.bicepparam`.
+   per §4 — prod `apim_sku = "Standard"` is pre-set in `prod.tfvars`.
 2. Apply — APIM takes ~15–30 min to create (Consumption fastest).
 3. Create client subscriptions (§6), share gateway URL + key out of band.
 4. Enable `validate-jwt` when the Entra app registration exists.
 5. When the app is public/locked down differently, revisit §4's backend
    allow-path table.
 6. **Rollback:** APIM config is 100% IaC — a bad policy/API change reverts by
-   re-applying the previous git SHA through P1/P2; ad-hoc portal edits revert
+   re-applying the previous git SHA through P1; ad-hoc portal edits revert
    via API → Revisions → *Revert to this revision* (docs/04 §8.3).

@@ -30,7 +30,7 @@ variable "deploy_apim" {
 }
 
 variable "admin_group_object_ids" {
-  description = "Entra ID object IDs of groups granted AKS cluster administrator. Empty means nobody can administer the cluster once local accounts are disabled."
+  description = "Additional Entra ID group object IDs granted AKS cluster administrator; the Terraform caller also receives cluster-scoped AKS RBAC Cluster Admin."
   type        = list(string)
   default     = []
 }
@@ -39,6 +39,10 @@ variable "deploy_appgw" {
   description = "Deploy Application Gateway WAF v2 — the customer-facing public frontend (docs/02 §7). OFF in sandbox/dev/uat by default (cost audit, docs/08 §2) — WAF_v2 ≈ $150-200/mo standing. ON in prod."
   type        = bool
   default     = true
+  validation {
+    condition     = var.environment != "sandbox" || !var.deploy_appgw
+    error_message = "The sandbox must use the Container Apps managed HTTPS endpoint; Application Gateway's IP listener uses a self-signed certificate."
+  }
 }
 
 variable "deploy_dns" {
@@ -60,7 +64,7 @@ variable "deploy_agic" {
 variable "location" {
   description = "Primary Azure region (primary region for all envs; DR uses paired region)."
   type        = string
-  default     = "southeastasia"
+  default     = "malaysiawest"
 }
 
 variable "dr_location" {
@@ -183,6 +187,41 @@ variable "appsvc_plan_sku" {
   default = "P1v3"
 }
 
+variable "container_image" {
+  description = "Image tag in the sandbox ACR; empty uses the initial reference image."
+  type        = string
+  default     = ""
+}
+
+variable "container_port" {
+  description = "HTTP port exposed by the Container App image."
+  type        = number
+  default     = 8080
+}
+
+variable "container_probe_path" {
+  description = "HTTP path used by Container Apps readiness and liveness probes."
+  type        = string
+  default     = "/healthz"
+}
+
+variable "deployment_id" {
+  description = "CI run ID used to reset the sandbox's three-hour expiration."
+  type        = string
+  default     = "manual"
+}
+
+variable "github_actions_principal_id" {
+  description = "Object ID of the GitHub Actions OIDC service principal allowed to push sandbox images."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.github_actions_principal_id == "" || can(regex("^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$", var.github_actions_principal_id))
+    error_message = "github_actions_principal_id must be empty or a valid object ID."
+  }
+}
+
 variable "apim_sku" {
   description = "API Management tier (docs/10 §4): Consumption (default, $0 idle) | Developer | Basic | Standard (prod) | Premium."
   type        = string
@@ -208,7 +247,7 @@ variable "dns_zone_name" {
 }
 
 variable "appgw_hostname" {
-  description = "Public hostname served by the gateway. Null = www.<dns_zone_name>."
+  description = "Public hostname served by the gateway. Null = www.<dns_zone_name>; empty = hostless listener for a sandbox IP endpoint."
   type        = string
   default     = null
 }

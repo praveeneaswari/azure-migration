@@ -7,8 +7,8 @@
 
 ## 1. Executive summary
 
-We propose migrating line-of-business applications from our on-premises datacentres to Azure using
-a **hub-and-spoke landing zone**, **infrastructure-as-code in both Terraform and Bicep**, and
+we propose migrating line-of-business applications from our on-premises datacentres to Azure using
+a **hub-and-spoke landing zone**, **Terraform infrastructure-as-code**, and
 **DevSecOps pipelines that make security a gate, not an afterthought**. Applications will run on
 one of four candidate platforms — the choice is staged for management decision with a full
 comparison in §5 and [03-LLD-Compute-Options.md](03-LLD-Compute-Options.md).

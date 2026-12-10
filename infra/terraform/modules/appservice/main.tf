@@ -8,6 +8,11 @@
 variable "name_prefix" { type = string }
 variable "location" { type = string }
 variable "rg_name" { type = string }
+variable "plan_rg_name" {
+  type        = string
+  description = "Resource group for the App Service plan. Empty uses rg_name."
+  default     = ""
+}
 variable "tags" { type = map(string) }
 
 variable "vnet_id" { type = string }
@@ -25,6 +30,18 @@ variable "apim_public_ips" {
   default     = []
   description = "APIM egress IPs to allow alongside the App Gateway subnet (docs/10 §4). Empty for Consumption tier (shared egress)."
 }
+variable "allow_apim_service_tag" {
+  type    = bool
+  default = false
+}
+variable "deploy_staging_slot" {
+  type    = bool
+  default = true
+}
+variable "container_image" {
+  type    = string
+  default = ""
+}
 
 data "azurerm_client_config" "current" {}
 
@@ -33,7 +50,7 @@ data "azurerm_client_config" "current" {}
 resource "azurerm_service_plan" "main" {
   name                = "asp-${var.name_prefix}"
   location            = var.location
-  resource_group_name = var.rg_name
+  resource_group_name = var.plan_rg_name != "" ? var.plan_rg_name : var.rg_name
   os_type             = "Linux"
   sku_name            = var.plan_sku
   tags                = var.tags
@@ -102,6 +119,16 @@ resource "azurerm_linux_web_app" "main" {
       virtual_network_subnet_id = var.allowed_access_subnet_id
     }
 
+    dynamic "ip_restriction" {
+      for_each = var.allow_apim_service_tag ? [1] : []
+      content {
+        name        = "allow-apim-service-tag"
+        priority    = 105
+        action      = "Allow"
+        service_tag = "ApiManagement"
+      }
+    }
+
     # APIM -> this app: exact egress IPs (Developer/Basic/Standard/Premium
     # publish exclusive statics). One rule per IP, priorities 110+ (docs/10).
     # Also on the staging slot so a swap can't lose the gateway's access.
@@ -117,7 +144,7 @@ resource "azurerm_linux_web_app" "main" {
     }
 
     application_stack {
-      docker_image_name   = "sample/app" # replaced by pipeline
+      docker_image_name   = var.container_image != "" ? var.container_image : "sample-app:latest"
       docker_registry_url = "https://${data.azurerm_container_registry.acr.login_server}"
     }
   }
@@ -134,7 +161,10 @@ resource "azurerm_linux_web_app" "main" {
 
   app_settings = {
     DOCKER_ENABLE_CI = "true"
+    WEBSITES_PORT    = "8080"
   }
+
+  depends_on = [azurerm_role_assignment.acr_pull]
 }
 
 data "azurerm_container_registry" "acr" {
@@ -145,6 +175,7 @@ data "azurerm_container_registry" "acr" {
 # --- Staging slot ----------------------------------------------------------
 
 resource "azurerm_linux_web_app_slot" "staging" {
+  count          = var.deploy_staging_slot ? 1 : 0
   name           = "staging"
   app_service_id = azurerm_linux_web_app.main.id # azurerm 4.x rename (was web_app_id)
   https_only     = true
@@ -170,6 +201,16 @@ resource "azurerm_linux_web_app_slot" "staging" {
       virtual_network_subnet_id = var.allowed_access_subnet_id
     }
 
+    dynamic "ip_restriction" {
+      for_each = var.allow_apim_service_tag ? [1] : []
+      content {
+        name        = "allow-apim-service-tag"
+        priority    = 105
+        action      = "Allow"
+        service_tag = "ApiManagement"
+      }
+    }
+
     # keep slot config identical to prod (swap swaps restrictions too)
     dynamic "ip_restriction" {
       for_each = var.apim_public_ips
@@ -183,7 +224,7 @@ resource "azurerm_linux_web_app_slot" "staging" {
     }
 
     application_stack {
-      docker_image_name   = "sample/app"
+      docker_image_name   = var.container_image != "" ? var.container_image : "sample-app:latest"
       docker_registry_url = "https://${data.azurerm_container_registry.acr.login_server}"
     }
   }
@@ -231,7 +272,7 @@ output "default_hostname" {
 }
 
 output "staging_slot_name" {
-  value = azurerm_linux_web_app_slot.staging.name
+  value = try(azurerm_linux_web_app_slot.staging[0].name, null)
 }
 
 output "principal_id" {

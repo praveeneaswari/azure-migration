@@ -1,7 +1,7 @@
 # 08 — Cost Governance & Non-Prod Cost Audit
 
 **Audience:** management + platform team · **Companion to:** docs/07 (deck),
-docs/04 §3 (P5 pipeline), SANDBOX.md (free-tier trial)
+docs/04 §3 (P4 pipeline), SANDBOX.md (free-tier trial)
 
 **Verdict of this audit:** the package originally shipped *design-complete*
 everywhere — every expensive platform piece on, in every non-prod environment,
@@ -15,10 +15,10 @@ removing anything from the design: every piece stays one IaC flag away.
 
 | Area | Files reviewed | Result |
 |---|---|---|
-| Per-env defaults (compute, SKUs, flags) | `envs/{dev,uat,prod,sandbox}.tfvars` + `.bicepparam` | **3 findings — fixed** (§2) |
-| Always-on platform services (firewall, VPN, bastion, gates) | root `main.tf` / `main.bicep` modules | **2 findings — fixed in dev/uat** |
+| Per-env defaults (compute, SKUs, flags) | `envs/{dev,uat,prod,sandbox}.tfvars` | **3 findings — fixed** (§2) |
+| Always-on platform services (firewall, VPN, bastion, gates) | Terraform root and modules | **2 findings — fixed in dev/uat** |
 | Paid security add-ons | `defender_plans` defaults | **1 finding — fixed in dev** |
-| Hours-of-operation (nights/weekends) | — | **gap — filled by P5 schedule** (§3) |
+| Hours-of-operation (nights/weekends) | — | **gap — filled by P4 schedule** (§3) |
 | Logging / monitoring run-rate | `modules/monitoring` | OK — first 5 GB/mo free, retention documented (§5) |
 | Container compute | `modules/containerapps` | OK — scale-to-zero by design |
 | Sandbox (free-tier trial) | `sandbox.tfvars`, SANDBOX.md | OK — already trimmed in the sandbox pass |
@@ -28,11 +28,11 @@ removing anything from the design: every piece stays one IaC flag away.
 
 | # | Finding | Before | After | Saving |
 |---|---|---|---|---|
-| 1 | Azure Firewall Standard running in **dev and uat** continuously | `deploy_firewall = true` (default) | `false` in dev + uat (Terraform **and** Bicep) | **~$840/mo × 2 envs** |
+| 1 | Azure Firewall Standard running in **dev and uat** continuously | `deploy_firewall = true` (default) | `false` in dev + uat | **~$840/mo × 2 envs** |
 | 2 | S2S VPN gateway VpnGw1 running in **dev and uat** continuously | `deploy_connectivity = true` (default) | `false` in dev + uat | **~$137/mo × 2 envs** |
 | 3 | VMSS rehost stack deployed in dev although the decision is deferred | `compute_options.vmss = true` | `false` in dev (uat keeps it for rehost validation) | ~$50/mo + disk |
 | 4 | All 10 paid Defender plans billed in dev | `defender_plans` default all `true` | dev = free **Cloud Posture only** (Secure Score + policy stay on); uat/prod keep every plan | est. ~$30–60/mo |
-| 5 | Non-prod compute burning all weekend | no schedule | **P5 weekend schedule** — stop Fri 20:00 SGT, start Mon 08:00 SGT (§3) | AKS/VMSS × 2 days/week |
+| 5 | Non-prod compute burning all weekend | no schedule | **P4 weekend schedule** — stop Fri 20:00 SGT, start Mon 08:00 SGT (§3) | AKS/VMSS × 2 days/week |
 | 6 | Public frontend added **post-audit** (App Gateway WAF_v2 + public DNS zone, docs/02 §6/§7) | — | `deploy_appgw = false` in **dev/uat/sandbox** (`deploy_dns = false` in sandbox too); ON only in prod | WAF_v2 **~$150–200/mo** and zone **~$0.90/mo** are never standing cost outside prod |
 
 **Deliberately NOT changed (justified cost):**
@@ -48,9 +48,9 @@ removing anything from the design: every piece stays one IaC flag away.
 | APIM (added post-audit) | **Consumption tier = $0 idle** (per-call billing) in dev/uat/sandbox; prod runs Standard deliberately (SLA + static egress IPs) — see docs/10 §4 |
 | App Gateway WAF_v2 in **prod** (added post-audit) | it *is* the customer-facing edge (docs/02 §7) — ~$150–200/mo standing, budgeted as prod run-rate. Dev/uat/sandbox pay nothing: `deploy_appgw = false`. Public DNS zone **$0.90/mo** stays on in dev/uat (delegation testable), off in sandbox |
 
-**How to enable a piece briefly (dev/uat):** flip the flag in **both**
-`envs/<env>.tfvars` and `envs/<env>.bicepparam` (keep the two IaC tracks in
-parity), apply, demo/test, flip back, apply. Same pattern as SANDBOX.md §5.
+**How to enable a piece briefly (dev/uat):** flip the flag in
+`envs/<env>.tfvars`, apply, demo/test, flip back, apply. Same pattern as
+SANDBOX.md §5.
 
 ## 3. Weekend / after-hours shutdown (non-prod)
 
@@ -58,8 +58,8 @@ parity), apply, demo/test, flip back, apply. Same pattern as SANDBOX.md §5.
 
 | Piece | Mechanism | Job |
 |---|---|---|
-| **AKS** (dev, uat) | `az aks stop` / `az aks start` — deallocates control plane + nodes, state preserved 12 months | P5 |
-| **VMSS + standalone VMs** | `az vmss deallocate` / `az vmss start` (stopped ≠ deallocated — we deallocate, so billing stops) | P5 |
+| **AKS** (dev, uat) | `az aks stop` / `az aks start` — deallocates control plane + nodes, state preserved 12 months | P4 |
+| **VMSS + standalone VMs** | `az vmss deallocate` / `az vmss start` (stopped ≠ deallocated — we deallocate, so billing stops) | P4 |
 | **Container Apps** | nothing — already scale-to-zero | — |
 | **App Service plan** | **cannot be stopped** — the plan bills even with all apps stopped (only Free-SKU downscale, plan deletion, or the plan SKU itself stops billing) | reported by the script; keep `B1v3` (~$13) or set `compute_options.appservice = false` |
 | **Azure Firewall / VPN gateway** | **cannot be stopped** while provisioned — billing is hourly from provisioning | already off in dev/uat (§2); toggle flags for windows |
@@ -71,7 +71,7 @@ parity), apply, demo/test, flip back, apply. Same pattern as SANDBOX.md §5.
 - **Script:** `automation/nonprod-start-stop.ps1` — PowerShell, runs on your
   Windows box *and* on the GitHub runner (`pwsh`). Supports `-WhatIf`.
   It hard-rejects `prod`.
-- **Schedule:** `pipelines/github-actions/nonprod-schedule.yml` (**P5**), OIDC
+- **Schedule:** `pipelines/github-actions/nonprod-schedule.yml` (**P4**), OIDC
   login (no secrets):
   - `cron: 0 12 * * 5` → Friday 12:00 UTC = **Fri 20:00 SGT — Stop**
   - `cron: 0 0 * * 1` → Monday 00:00 UTC = **Mon 08:00 SGT — Start**
@@ -89,7 +89,7 @@ parity), apply, demo/test, flip back, apply. Same pattern as SANDBOX.md §5.
 > Automation runbook or Logic App on the same cron (docs/09 §5 lists the
 > trade-offs).
 
-### Expected saving (P5 + §2 trims, per month)
+### Expected saving (P4 + §2 trims, per month)
 
 | Env | Before (24×7) | After |
 |---|---|---|
@@ -127,7 +127,7 @@ parity), apply, demo/test, flip back, apply. Same pattern as SANDBOX.md §5.
 
 - Cost analysis filtered on `costcenter=platform-dev` **before vs after** this
   audit (screenshot the run-rate drop).
-- P5 pipeline run log: Friday stop → resources `deallocated`, Monday start.
+- P4 pipeline run log: Friday stop → resources `deallocated`, Monday start.
 - `terraform plan` with `deploy_firewall = false` → plan shows firewall
   destroy only; nothing else changes (cost is controlled by code).
 - Budget alert email from the 80% threshold.

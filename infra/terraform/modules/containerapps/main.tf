@@ -19,6 +19,18 @@ variable "environment" {
   type        = string
   default     = "dev"
 }
+variable "container_image" {
+  type    = string
+  default = ""
+}
+variable "container_port" {
+  type    = number
+  default = 8080
+}
+variable "container_probe_path" {
+  type    = string
+  default = "/healthz"
+}
 
 # --- Log Analytics (ACA needs a dedicated workspace reference) ------------
 
@@ -28,21 +40,27 @@ resource "azurerm_log_analytics_workspace" "aca" {
   resource_group_name = var.rg_name
   sku                 = "PerGB2018"
   retention_in_days   = 30
+  daily_quota_gb      = 1
   tags                = var.tags
 }
 
 # --- Container Apps environment (VNet-injected) ---------------------------
 
 resource "azurerm_container_app_environment" "main" {
-  name                       = "cae-${var.name_prefix}"
-  location                   = var.location
-  resource_group_name        = var.rg_name
-  log_analytics_workspace_id = azurerm_log_analytics_workspace.aca.id
-  # azurerm 4.x: workload_profile_name removed — consumption-only by default
-  # (add workload_profile blocks explicitly for dedicated profiles)
+  name                           = "cae-${var.name_prefix}"
+  location                       = var.location
+  resource_group_name            = var.rg_name
+  log_analytics_workspace_id     = azurerm_log_analytics_workspace.aca.id
   infrastructure_subnet_id       = var.cae_subnet
-  internal_load_balancer_enabled = true # private env; ingress via App Gateway
+  internal_load_balancer_enabled = var.environment != "sandbox"
   tags                           = var.tags
+
+  workload_profile {
+    name                  = "Consumption"
+    workload_profile_type = "Consumption"
+    maximum_count         = 0
+    minimum_count         = 0
+  }
 }
 
 # --- Managed identity for the reference app -------------------------------
@@ -66,13 +84,20 @@ resource "azurerm_role_assignment" "kv_secrets_user" {
   principal_id         = azurerm_user_assigned_identity.app.principal_id
 }
 
+data "azurerm_container_registry" "acr" {
+  name                = split("/", var.acr_id)[8]
+  resource_group_name = split("/", var.acr_id)[4]
+}
+
 # --- Reference app (replace image with your app's digest) ------------------
 
 resource "azurerm_container_app" "app" {
+  count                        = var.container_image != "" || var.environment == "sandbox" ? 1 : 0
   name                         = "ca-${var.name_prefix}-app"
   container_app_environment_id = azurerm_container_app_environment.main.id
   resource_group_name          = var.rg_name
   revision_mode                = "Multiple" # blue/green revisions, instant rollback
+  workload_profile_name        = "Consumption"
   tags                         = var.tags
 
   identity {
@@ -80,9 +105,14 @@ resource "azurerm_container_app" "app" {
     identity_ids = [azurerm_user_assigned_identity.app.id]
   }
 
+  registry {
+    server   = data.azurerm_container_registry.acr.login_server
+    identity = azurerm_user_assigned_identity.app.id
+  }
+
   ingress {
-    external_enabled = false # internal; App Gateway fronts it
-    target_port      = 8080
+    external_enabled = var.environment == "sandbox"
+    target_port      = var.container_port
     transport        = "auto"
 
     traffic_weight {
@@ -93,12 +123,12 @@ resource "azurerm_container_app" "app" {
 
   template {
     # dev scales to zero; uat/prod keep one warm replica
-    min_replicas = var.environment == "dev" ? 0 : 1
-    max_replicas = 10
+    min_replicas = contains(["dev", "sandbox"], var.environment) ? 0 : 1
+    max_replicas = var.environment == "sandbox" ? 1 : 10
 
     container {
       name   = "app"
-      image  = "mcr.microsoft.com/appsvcs/sample/helloworld:latest" # replaced by pipeline digest
+      image  = var.container_image != "" ? "${data.azurerm_container_registry.acr.login_server}/${var.container_image}" : "mcr.microsoft.com/k8se/quickstart:latest"
       cpu    = 0.5
       memory = "1Gi"
 
@@ -108,17 +138,17 @@ resource "azurerm_container_app" "app" {
       }
 
       readiness_probe {
-        transport        = "http" # azurerm 4.x: flat attrs, no http_get block
-        port             = 8080
-        path             = "/healthz"
+        transport        = "HTTP" # azurerm 4.x: flat attrs, no http_get block
+        port             = var.container_port
+        path             = var.container_probe_path
         initial_delay    = 5
         interval_seconds = 10
       }
 
       liveness_probe {
-        transport        = "http"
-        port             = 8080
-        path             = "/healthz"
+        transport        = "HTTP"
+        port             = var.container_port
+        path             = var.container_probe_path
         initial_delay    = 15
         interval_seconds = 30
       }
@@ -129,7 +159,10 @@ resource "azurerm_container_app" "app" {
       name                = "http"
       concurrent_requests = 50
     }
+
   }
+
+  depends_on = [azurerm_role_assignment.acr_pull]
 }
 
 # --- Diagnostics ------------------------------------------------------------
@@ -155,11 +188,11 @@ output "environment_id" {
 }
 
 output "app_fqdn" {
-  value = try(azurerm_container_app.app.ingress[0].fqdn, null)
+  value = try(azurerm_container_app.app[0].ingress[0].fqdn, null)
 }
 
 output "app_revision" {
-  value = azurerm_container_app.app.latest_revision_name
+  value = try(azurerm_container_app.app[0].latest_revision_name, null)
 }
 
 output "user_assigned_identity_id" {

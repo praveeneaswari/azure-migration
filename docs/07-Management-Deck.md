@@ -104,4 +104,4 @@ Azure Migrate after phase 1 — present the framework now, exact figures after a
 | "Is our data safe (PDPA)?" | Private by default, classified by tag, encrypted, access-logged in Sentinel — mapped in doc 05 §4. |
 | "How much will it cost?" | Framework today, real numbers after Azure Migrate assessment (phase 1, week 4); budgets enforced from day one. |
 | "What if it fails?" | Pre-agreed rollback triggers, rehearsed backups, 72 h warm source; cutover is reversible in minutes. |
-| "Why both Terraform and Bicep?" | Both module sets exist so teams aren't forced onto one tool; per environment we run one, never both on the same resources. |
+| "Why Terraform?" | Terraform is the single infrastructure-as-code tool, keeping planning, state management, and deployment consistent across environments. |

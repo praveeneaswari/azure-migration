@@ -13,7 +13,7 @@ contains the three missing pieces:
 |---|---|---|
 | **Merge to `main`** (agent opens PR → CI green → merge) | P1 runs: fmt → validate → tflint → **Checkov** → **Trivy** → **gitleaks** → plan → **OPA fail-closed policy** → apply **dev** automatically → apply **uat** (1 approval) → apply **prod** (2 approvals) | uat/prod approvals only — by design |
 | **`workflow_dispatch`** (agent or human presses the button) | P1 applies any single env on demand: `gh workflow run infra-terraform.yml -f environment=dev` | none for dev |
-| **Direct IaC run** (agent shell with OIDC login) | `terraform apply -var-file=envs/<env>.tfvars` or `az deployment sub create … -p envs/<env>.bicepparam` | none |
+| **Direct IaC run** (agent shell with OIDC login) | `terraform apply -var-file=envs/<env>.tfvars` | none |
 
 There is **no portal clicking, no SSH, no hand-carried state** anywhere in the
 path. Everything an agent needs is in git.
@@ -29,7 +29,7 @@ the only manual steps, all ~30 minutes, all done once:
 | 2 | Service principal + **federated credential** for GitHub OIDC (no secret!) | `az ad sp create-for-rbac --role contributor --scopes /subscriptions/<id> --name sp-lz-deploy` then add a federated credential whose issuer is `https://token.actions.githubusercontent.com` |
 | 3 | Remote state storage (one-off) | `az storage account create …` + `terraform { backend "azurerm" {} }` |
 | 4 | GitHub Environments + variables | repo **Settings → Environments**: `lz-dev` (no rules), `lz-uat` (1 reviewer), `lz-prod` (2 reviewers); add `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` as environment **variables** |
-| 5 | Copy pipeline YAML | `pipelines/github-actions/*.yml` → `.github/workflows/` |
+| 5 | Configure GitHub Actions | workflows in `.github/workflows/` and repository variables |
 
 After that, **every subsequent deploy is autonomous** — the agent never sees a
 credential: `azure/login@v2` exchanges the OIDC token at run time
@@ -42,7 +42,6 @@ credential: `azure/login@v2` exchanges the OIDC token at run time
 git checkout -b feat/add-waf-rules
 terraform -chdir=infra/terraform/root fmt -check -recursive
 terraform -chdir=infra/terraform/root validate
-bicep build infra/bicep/main.bicep --stdout > /dev/null
 
 # 2. open PR → CI runs the full security strip (docs/05 §1) automatically
 gh pr create --fill
@@ -58,7 +57,7 @@ gh run watch
 
 # 5. prove it
 terraform -chdir=infra/terraform/root output -json
-az deployment sub list --query "[].{name:name,state:properties.provisioningState}"
+az resource list --query "[].{name:name,type:type}" --output table
 ```
 
 An agent doing steps 1–4 is fully autonomous; step 3's uat/prod pause is an
@@ -70,10 +69,10 @@ auto-approve if you accept the risk).
 | Rail | Where | Effect |
 |---|---|---|
 | Fail-closed plan policy | `security/conftest/policy.rego` | any deny (public IP, missing tags, disabled logging, soft-delete off) blocks the PR |
-| IaC SAST | Checkov + Trivy config in P1/P2 | HIGH/CRITICAL misconfig blocks |
+| IaC SAST | Checkov + Trivy config in P1 | HIGH/CRITICAL misconfig blocks |
 | Secrets scan | gitleaks on every PR | a leaked key stops the rollout before Azure ever sees it |
 | Human gates | GitHub Environments `lz-uat`/`lz-prod` | dev-only is automatic; uat = 1 reviewer, prod = 2 |
-| Env isolation | one tfvars/bicepparam per env | an agent targeting `dev` physically cannot write `prod` |
+| Env isolation | one tfvars file per env | an agent targeting `dev` physically cannot write `prod` |
 | Concurrency group | P1 `concurrency:` | two rollouts can't race on state |
 | prod guard | `nonprod-start-stop.ps1` throws on `prod` | schedule can never touch production |
 | Drift detection | merge-diff → `terraform plan` in PR | portal changes show up as code diffs on the next run |
@@ -82,7 +81,7 @@ auto-approve if you accept the risk).
 
 | Option | Pros | Cons |
 |---|---|---|
-| **GitHub Actions cron (chosen — P5)** | zero Azure setup, same OIDC, visible in PR history | disabled after 60 days of repo inactivity |
+| **GitHub Actions cron (chosen — P4)** | zero Azure setup, same OIDC, visible in PR history | disabled after 60 days of repo inactivity |
 | Azure Automation runbook | first-party scheduler, runs in Azure | extra account + runbook to manage |
 | Logic App on recurrence | visual, easy to extend (Teams alert) | another resource to govern |
 | `az aks stop` via portal | manual | doesn't scale, nobody does it on Friday evening |

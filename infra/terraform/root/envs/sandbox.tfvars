@@ -1,12 +1,8 @@
-# sandbox — FREE-TIER TRIAL environment (see SANDBOX.md)
-# Fits inside Azure's $200/30-day free credit with room for short demos.
-#
-# Always-on cost ≈ $20-25/mo (ACR + App Service B1v3 + ACA at scale-to-zero
-# + Log Analytics within free tier; fabric resources free).
-# Expensive pieces are OFF by default — see demo toggles below.
+# sandbox — temporary Free Trial environment (see SANDBOX.md)
+# The sandbox workflow destroys this environment three hours after deployment.
 
 environment = "sandbox"
-location    = "southeastasia"
+location    = "malaysiawest"
 dr_location = "eastasia"
 org         = "nw"
 
@@ -22,8 +18,8 @@ subnets = {
   hub_bastion     = "172.22.2.0/26" # AzureBastionSubnet
   hub_shared      = "172.22.3.0/24"
   spoke_appgw     = "172.23.0.0/24"
-  spoke_aks_nodes = "172.23.1.0/22"
-  spoke_cae       = "172.23.5.0/23"
+  spoke_aks_nodes = "172.23.12.0/22"
+  spoke_cae       = "172.23.4.0/23"
   spoke_appsvc    = "172.23.7.0/24"
   spoke_data      = "172.23.8.0/24"
   spoke_mgmt      = "172.23.9.0/24"
@@ -31,17 +27,25 @@ subnets = {
 }
 
 # --- Compute options (docs/03) --------------------------------------------
-# Cheap/always-on: containerapps (scale-to-zero) + appservice (B1v3).
-# Expensive: aks (~$70/mo for 2×D2s_v5), vmss (~$50/mo) — enable for a
-# short demo, then set back to false and apply (SANDBOX.md §5).
+# AKS is enabled for this short sandbox demo using two D2s_v5 nodes. The
+# module disables autoscaling and omits the extra user pool to respect the
+# subscription's four-vCPU Dsv5 quota. App Service B1 remains disabled due to
+# Malaysia West capacity constraints.
 compute_options = {
-  aks           = false
+  aks           = true
   containerapps = true
-  appservice    = true
+  appservice    = false
   vmss          = false
 }
 
-# --- Expensive platform pieces: OFF (SANDBOX.md §5 demo toggles) ----------
+# Reset the three-hour sandbox expiry for this AKS demo.
+deployment_id               = "aks-demo-20261210"
+github_actions_principal_id = "308c6571-de91-4308-86a5-0488ebc1650a"
+
+container_port       = 80
+container_probe_path = "/"
+
+# --- Expensive platform pieces: OFF unless noted -------------------------
 # firewall ≈ $1.15/hr (~$840/mo) — flip true for a 2-4h demo (~$5), then off
 # connectivity (VPN gw) ≈ $0.19/hr (~$137/mo) — creation takes 30-45 min
 deploy_firewall     = false
@@ -51,8 +55,8 @@ deploy_connectivity = false
 # the gateway demo costs nothing while it waits for traffic.
 deploy_apim = true
 
-# Public frontend OFF — WAF_v2 ≈ $150-200/mo and a DNS zone ≈ $0.90/mo;
-# SANDBOX.md promises $0 standing cost. Flip both on for a short demo.
+# Use the Container Apps platform hostname and managed TLS; no public DNS zone
+# or self-signed Application Gateway listener is needed for the sandbox.
 deploy_appgw = false
 deploy_dns   = false
 deploy_agic  = false
@@ -62,9 +66,8 @@ vpn_gw_sku        = "VpnGw1"
 connectivity_mode = "vpn"
 onprem_asn        = 65001
 
-# SANDBOX.md promises Defender FREE tier. Without this override every paid
-# plan defaulted to true (~$30-60/mo standing), breaking the free-tier
-# contract. Cloud Posture is the only free plan.
+# Keep subscription-level Defender plans disabled in the sandbox. Paid plans
+# can exceed the trial budget and are managed outside the GitHub deployment.
 defender_plans = {
   virtual_machines   = false
   containers         = false
@@ -75,14 +78,17 @@ defender_plans = {
   kubernetes_service = false
   container_registry = false
   dns                = false
-  cloud_posture      = true
+  cloud_posture      = false
 }
 
 # Smallest sensible sizes
 vm_sku          = "Standard_D2s_v5"
 aks_node_count  = 2
 aks_vm_size     = "Standard_D2s_v5"
-appsvc_plan_sku = "B1v3"
+appsvc_plan_sku = "B1"
+
+# No custom hostname/DNS; the workflow reports the gateway IP endpoint.
+appgw_hostname = ""
 
 tags = {
   workload           = "landing-zone"

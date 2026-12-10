@@ -7,8 +7,8 @@ without its exit criteria being met.
 
 ## 1. Phase 0 — Mobilise (2 weeks)
 
-- [ ] Landing zone deployed to dev/uat/prod via `infra/terraform/root` (or Bicep) — pipeline P1 green
-- [ ] Pipelines P1–P3 imported, OIDC federated credentials created, variable groups filled
+- [ ] Landing zone deployed to dev/uat/prod via `infra/terraform/root` — pipeline P1 green
+- [ ] Pipelines P1–P4 imported, OIDC federated credentials created, variable groups filled
 - [ ] Security tooling live: SonarQube project, gitleaks, Checkov, Trivy, Kyverno, ZAP runner, Defender plans enabled, Sentinel connected
 - [ ] Azure Migrate project created, collectors scheduled
 - [ ] Address plan verified against real on-prem ranges (doc 02 §2) — sign-off by network team

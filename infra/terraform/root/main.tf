@@ -8,48 +8,90 @@ locals {
   name_prefix = "${var.org}-${var.environment}"
   base_tags = merge(var.tags, {
     environment = var.environment
-    region      = var.location
+    region      = var.location == "malaysiawest" ? "Southeast Asia" : var.location
+    location    = var.location == "malaysiawest" ? "Malaysia" : var.location
   })
 
   # App Service name is deterministic (app-<prefix>-web), so the APIM backend
   # URL can come from naming alone — that keeps apim -> appservice a one-way
   # dependency (appservice still consumes apim's egress IPs for its allow rule).
-  appsvc_hostname  = "app-${local.name_prefix}-web.azurewebsites.net"
-  apim_backend_url = var.compute_options.appservice ? "https://${local.appsvc_hostname}" : ""
+  appsvc_hostname = "app-${local.name_prefix}-web.azurewebsites.net"
+  apim_backend_url = var.environment == "sandbox" && var.compute_options.containerapps && var.container_image != "" ? "https://${module.containerapps[0].app_fqdn}" : (
+    var.compute_options.appservice ? "https://${local.appsvc_hostname}" : ""
+  )
 
   # Public frontend: the A record is derived from the zone + hostname so the
   # dns module never has to know about the gateway (no dns <-> appgw cycle).
-  appgw_hostname = coalesce(var.appgw_hostname, "www.${var.dns_zone_name}")
+  appgw_hostname = var.appgw_hostname != null ? var.appgw_hostname : "www.${var.dns_zone_name}"
   # record name relative to the apex ('' = apex record)
   appgw_dns_name = local.appgw_hostname == var.dns_zone_name ? "" : trimsuffix(local.appgw_hostname, ".${var.dns_zone_name}")
+
+  sandbox_resource_group_names = {
+    hub        = "rg-${local.name_prefix}-hub"
+    spoke      = "rg-${local.name_prefix}-spoke"
+    security   = "rg-${local.name_prefix}-security"
+    monitoring = "rg-${local.name_prefix}-monitoring"
+  }
+
+  hub_rg_name        = var.environment == "sandbox" ? data.azurerm_resource_group.sandbox["hub"].name : azurerm_resource_group.hub[0].name
+  spoke_rg_name      = var.environment == "sandbox" ? data.azurerm_resource_group.sandbox["spoke"].name : azurerm_resource_group.spoke[0].name
+  security_rg_name   = var.environment == "sandbox" ? data.azurerm_resource_group.sandbox["security"].name : azurerm_resource_group.security[0].name
+  monitoring_rg_name = var.environment == "sandbox" ? data.azurerm_resource_group.sandbox["monitoring"].name : azurerm_resource_group.monitoring[0].name
+  spoke_rg_id        = var.environment == "sandbox" ? data.azurerm_resource_group.sandbox["spoke"].id : azurerm_resource_group.spoke[0].id
 }
 
 data "azurerm_client_config" "current" {}
 
+# Each deployment gets a fixed expiry in state so an independent scheduled
+# workflow can clean up even if the workflow that applied it is cancelled.
+resource "time_static" "sandbox_deployed" {
+  count = var.environment == "sandbox" ? 1 : 0
+
+  triggers = {
+    deployment_id = var.deployment_id
+  }
+}
+
+resource "time_offset" "sandbox_expires_at" {
+  count        = var.environment == "sandbox" ? 1 : 0
+  base_rfc3339 = time_static.sandbox_deployed[0].rfc3339
+  offset_hours = 3
+}
+
 # --- 1. Resource groups ---------------------------------------------------
 
 resource "azurerm_resource_group" "hub" {
+  count    = var.environment == "sandbox" ? 0 : 1
   name     = "rg-${local.name_prefix}-hub"
   location = var.location
   tags     = local.base_tags
 }
 
 resource "azurerm_resource_group" "spoke" {
+  count    = var.environment == "sandbox" ? 0 : 1
   name     = "rg-${local.name_prefix}-spoke"
   location = var.location
   tags     = local.base_tags
 }
 
 resource "azurerm_resource_group" "security" {
+  count    = var.environment == "sandbox" ? 0 : 1
   name     = "rg-${local.name_prefix}-security"
   location = var.location
   tags     = local.base_tags
 }
 
 resource "azurerm_resource_group" "monitoring" {
+  count    = var.environment == "sandbox" ? 0 : 1
   name     = "rg-${local.name_prefix}-monitoring"
   location = var.location
   tags     = local.base_tags
+}
+
+data "azurerm_resource_group" "sandbox" {
+  for_each = var.environment == "sandbox" ? local.sandbox_resource_group_names : {}
+
+  name = each.value
 }
 
 # --- 2. Monitoring (deployed first: everything logs into it) --------------
@@ -57,12 +99,14 @@ resource "azurerm_resource_group" "monitoring" {
 module "monitoring" {
   source = "../modules/monitoring"
 
-  name_prefix     = local.name_prefix
-  location        = var.location
-  rg_name         = azurerm_resource_group.monitoring.name
-  tags            = local.base_tags
-  subscription_id = data.azurerm_client_config.current.subscription_id
-  alert_scopes    = ["/subscriptions/${data.azurerm_client_config.current.subscription_id}"]
+  name_prefix            = local.name_prefix
+  location               = var.location
+  rg_name                = local.monitoring_rg_name
+  tags                   = local.base_tags
+  subscription_id        = data.azurerm_client_config.current.subscription_id
+  alert_scopes           = ["/subscriptions/${data.azurerm_client_config.current.subscription_id}"]
+  firewall_alert_enabled = var.deploy_firewall
+  vpn_alert_enabled      = var.deploy_connectivity
 }
 
 # --- 3. Security baseline (Key Vault, policies, Defender plans) -----------
@@ -72,11 +116,34 @@ module "security" {
 
   name_prefix      = local.name_prefix
   location         = var.location
-  rg_name          = azurerm_resource_group.security.name
+  rg_name          = local.security_rg_name
   tags             = local.base_tags
   defender_plans   = var.defender_plans
   log_analytics_id = module.monitoring.log_analytics_workspace_id
-  spoke_rg_id      = azurerm_resource_group.spoke.id
+  spoke_rg_id      = local.spoke_rg_id
+  policy_definition_ids = {
+    deny_public_nic_ip      = "/subscriptions/${data.azurerm_client_config.current.subscription_id}/providers/Microsoft.Authorization/policyDefinitions/deny-public-nic-ip"
+    deny_blob_public_access = "/subscriptions/${data.azurerm_client_config.current.subscription_id}/providers/Microsoft.Authorization/policyDefinitions/deny-blob-public-access"
+    require_tags            = "/subscriptions/${data.azurerm_client_config.current.subscription_id}/providers/Microsoft.Authorization/policyDefinitions/require-standard-tags"
+  }
+}
+
+# The authenticated GitHub Actions principal needs push rights for the sample
+# image; this assignment is removed with the sandbox ACR during teardown.
+resource "azurerm_role_assignment" "github_acr_push" {
+  scope                = module.security.acr_id
+  role_definition_name = "AcrPush"
+  principal_id         = data.azurerm_client_config.current.object_id
+}
+
+resource "azurerm_role_assignment" "github_actions_acr_push" {
+  count = var.environment == "sandbox" && var.compute_options.aks && var.github_actions_principal_id != "" ? 1 : 0
+
+  scope                            = module.security.acr_id
+  role_definition_name             = "AcrPush"
+  principal_id                     = var.github_actions_principal_id
+  principal_type                   = "ServicePrincipal"
+  skip_service_principal_aad_check = true
 }
 
 # --- 4. Network (hub + spoke VNets, NSGs, UDRs, WAF) ----------------------
@@ -86,8 +153,8 @@ module "network" {
 
   name_prefix   = local.name_prefix
   location      = var.location
-  rg_hub_name   = azurerm_resource_group.hub.name
-  rg_spoke_name = azurerm_resource_group.spoke.name
+  rg_hub_name   = local.hub_rg_name
+  rg_spoke_name = local.spoke_rg_name
   tags          = local.base_tags
 
   hub_cidr   = var.hub_cidr
@@ -97,6 +164,7 @@ module "network" {
   # Azure Firewall always takes the 4th address of its /26 subnet (.4);
   # null when deploy_firewall=false (sandbox) so the UDR route is omitted
   firewall_private_ip = var.deploy_firewall ? cidrhost(var.subnets.hub_firewall, 4) : null
+  appservice_enabled  = var.compute_options.appservice
 }
 
 # --- 5. Firewall (Premium/Standard + policy) ------------------------------
@@ -107,7 +175,7 @@ module "firewall" {
 
   name_prefix      = local.name_prefix
   location         = var.location
-  rg_name          = azurerm_resource_group.hub.name
+  rg_name          = local.hub_rg_name
   tags             = local.base_tags
   hub_vnet_id      = module.network.hub_vnet_id
   firewall_subnet  = module.network.hub_subnet_ids["AzureFirewallSubnet"]
@@ -127,7 +195,7 @@ module "connectivity" {
 
   name_prefix    = local.name_prefix
   location       = var.location
-  rg_name        = azurerm_resource_group.hub.name
+  rg_name        = local.hub_rg_name
   tags           = local.base_tags
   hub_vnet_id    = module.network.hub_vnet_id
   gateway_subnet = module.network.hub_subnet_ids["GatewaySubnet"]
@@ -146,7 +214,7 @@ module "aks" {
 
   name_prefix    = local.name_prefix
   location       = var.location
-  rg_name        = azurerm_resource_group.spoke.name
+  rg_name        = local.spoke_rg_name
   tags           = local.base_tags
   vnet_id        = module.network.spoke_vnet_id
   node_subnet_id = module.network.spoke_subnet_ids["aks-nodes"]
@@ -160,7 +228,9 @@ module "aks" {
   log_analytics_id = module.monitoring.log_analytics_workspace_id
   aad_tenant_id    = data.azurerm_client_config.current.tenant_id
   # previously never passed -> no AAD admin group with local accounts disabled
-  admin_group_object_ids = var.admin_group_object_ids
+  admin_group_object_ids    = var.admin_group_object_ids
+  admin_principal_object_id = data.azurerm_client_config.current.object_id
+  sandbox                   = var.environment == "sandbox"
 
   # AGIC (docs/03 §2): only when the gateway exists AND AGIC is the chosen
   # routing owner — the module drops its platform rules accordingly.
@@ -173,16 +243,19 @@ module "containerapps" {
   count  = var.compute_options.containerapps ? 1 : 0
   source = "../modules/containerapps"
 
-  name_prefix      = local.name_prefix
-  location         = var.location
-  rg_name          = azurerm_resource_group.spoke.name
-  tags             = local.base_tags
-  environment      = var.environment
-  vnet_id          = module.network.spoke_vnet_id
-  cae_subnet       = module.network.spoke_subnet_ids["cae"]
-  acr_id           = module.security.acr_id
-  key_vault_id     = module.security.key_vault_id
-  log_analytics_id = module.monitoring.log_analytics_workspace_id
+  name_prefix          = local.name_prefix
+  location             = var.location
+  rg_name              = local.spoke_rg_name
+  tags                 = local.base_tags
+  environment          = var.environment
+  vnet_id              = module.network.spoke_vnet_id
+  cae_subnet           = module.network.spoke_subnet_ids["cae"]
+  acr_id               = module.security.acr_id
+  key_vault_id         = module.security.key_vault_id
+  log_analytics_id     = module.monitoring.log_analytics_workspace_id
+  container_image      = var.container_image
+  container_port       = var.container_port
+  container_probe_path = var.container_probe_path
 }
 
 module "appservice" {
@@ -191,19 +264,22 @@ module "appservice" {
 
   name_prefix              = local.name_prefix
   location                 = var.location
-  rg_name                  = azurerm_resource_group.spoke.name
+  rg_name                  = local.spoke_rg_name
   tags                     = local.base_tags
   vnet_id                  = module.network.spoke_vnet_id
   appsvc_subnet            = module.network.spoke_subnet_ids["appsvc"]
   allowed_access_subnet_id = module.network.spoke_subnet_ids["appgw"]
   plan_sku                 = var.appsvc_plan_sku
+  container_image          = var.container_image
   acr_id                   = module.security.acr_id
   key_vault_id             = module.security.key_vault_id
   log_analytics_id         = module.monitoring.log_analytics_workspace_id
 
   # APIM egress IPs get an explicit allow rule next to the App Gateway subnet
   # rule — the gateway path must not fight the Deny default (docs/10 §4).
-  apim_public_ips = try(module.apim[0].public_ip_addresses, [])
+  apim_public_ips        = try(module.apim[0].public_ip_addresses, [])
+  allow_apim_service_tag = var.environment == "sandbox" && var.deploy_apim
+  deploy_staging_slot    = var.environment != "sandbox"
 }
 
 module "vmss" {
@@ -212,7 +288,7 @@ module "vmss" {
 
   name_prefix      = local.name_prefix
   location         = var.location
-  rg_name          = azurerm_resource_group.spoke.name
+  rg_name          = local.spoke_rg_name
   tags             = local.base_tags
   vnet_id          = module.network.spoke_vnet_id
   workload_subnet  = module.network.spoke_subnet_ids["workloads"]
@@ -232,7 +308,7 @@ module "apim" {
 
   name_prefix = local.name_prefix
   location    = var.location
-  rg_name     = azurerm_resource_group.spoke.name
+  rg_name     = local.spoke_rg_name
   tags        = local.base_tags
 
   sku      = var.apim_sku
@@ -254,7 +330,7 @@ module "appgateway" {
 
   name_prefix = local.name_prefix
   location    = var.location
-  rg_name     = azurerm_resource_group.spoke.name
+  rg_name     = local.spoke_rg_name
   tags        = local.base_tags
   subnet_id   = module.network.spoke_subnet_ids["appgw"]
 
@@ -265,10 +341,17 @@ module "appgateway" {
   # rules and certs from Ingress objects), otherwise the platform rules.
   manage_routing = !var.deploy_agic
 
-  # Rehost path: the VMSS internal LB is the backend. try() keeps this an
-  # empty pool when the vmss option is off (502 until a backend is wired).
-  backend_addresses = try([module.vmss[0].ilb_private_ip], [])
-  backend_port      = 8080
+  # Sandbox routes through App Service over the Microsoft.Web service endpoint.
+  # Other environments retain the VMSS internal-LB path.
+  backend_addresses                   = var.environment == "sandbox" ? [] : try([module.vmss[0].ilb_private_ip], [])
+  backend_fqdns                       = var.environment == "sandbox" && var.compute_options.appservice ? [local.appsvc_hostname] : []
+  backend_port                        = var.environment == "sandbox" ? 443 : 8080
+  backend_protocol                    = var.environment == "sandbox" ? "Https" : "Http"
+  pick_host_name_from_backend_address = var.environment == "sandbox"
+  probe_host                          = var.environment == "sandbox" ? local.appsvc_hostname : ""
+  probe_protocol                      = var.environment == "sandbox" ? "Https" : "Http"
+
+  depends_on = [module.appservice]
 }
 
 module "dns" {
@@ -277,7 +360,7 @@ module "dns" {
 
   # hub RG: DNS lives with the other shared name services (docs/02 §6 puts
   # the DNS Private Resolver here too)
-  rg_name   = azurerm_resource_group.hub.name
+  rg_name   = local.hub_rg_name
   tags      = local.base_tags
   zone_name = var.dns_zone_name
 

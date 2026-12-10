@@ -2,7 +2,7 @@
 
 **Scope:** hub-and-spoke topology, address plan, subnets, NSGs, Azure Firewall policies, hybrid
 connectivity (S2S VPN → ExpressRoute), DNS, ingress/egress flows. Mirrors
-`infra/terraform/modules/{network,firewall,connectivity}` and the Bicep equivalents.
+`infra/terraform/modules/{network,firewall,connectivity}`.
 
 ---
 
@@ -196,7 +196,7 @@ firewall UDR, so hybrid traffic flows to the gateway; everything else flows to t
 
 | Layer | Solution |
 |---|---|
-| Public | **Azure DNS zone** for `example.com` (fill in per env) — deployed by the `dns` module (Terraform `modules/dns`, Bicep `dns.bicep`) in the **hub** RG next to the Private Resolver; DNSSEC optional |
+| Public | **Azure DNS zone** for `example.com` (fill in per env) — deployed by the Terraform `modules/dns` module in the **hub** RG next to the Private Resolver; DNSSEC optional |
 | Public record | A record `www.<zone>` (or apex) → App Gateway static IP, TTL **300** (lower before cutover so a rollback DNS flip is quick — docs/06 §4). Delegation: point the registrar at the zone's name servers (output `dns_name_servers`) |
 | In-VNet | Azure default DNS (168.63.129.16) |
 | Private PaaS names | Azure Private DNS zones (`privatelink.*`) linked to hub + spokes |

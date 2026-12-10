@@ -1,8 +1,8 @@
 # 03 — Low-Level Design: The Four Compute Options
 
-**Purpose:** management selects the steady-state platform after reading §8. All four are fully
-implemented in Terraform (`infra/terraform/modules/*`) and Bicep (`infra/bicep/modules/*`), gated
-behind flags, so the decision is reversible until an app is actually deployed.
+**Purpose:** management selects the steady-state platform after reading §8. All four are
+implemented in Terraform (`infra/terraform/modules/*`) and gated behind flags, so the decision is
+reversible until an app is actually deployed.
 
 ---
 
@@ -41,13 +41,13 @@ flowchart LR
 
 ### AGIC wiring — and the one-routing-owner rule
 
-The AGIC capability is fully built in both languages:
+The AGIC capability is built as a Terraform module:
 
-| Piece | Terraform | Bicep |
-|---|---|---|
-| Addon bound to an existing gateway | `modules/aks` `dynamic "ingress_application_gateway"` | `modules/aks.bicep` `addonProfiles.ingressApplicationGateway` |
-| RBAC | `agic_appgw_contributor` (Contributor on the gateway) + `agic_subnet_network_contributor` (Network Contributor on its subnet), `skip_service_principal_aad_check` | same two grants with `principalType: 'ServicePrincipal'` |
-| Toggle | root `deploy_agic` (validated: needs `deploy_appgw && compute_options.aks`) | root `deployAgic` param |
+| Piece | Terraform |
+|---|---|
+| Addon bound to an existing gateway | `modules/aks` `dynamic "ingress_application_gateway"` |
+| RBAC | `agic_appgw_contributor` (Contributor on the gateway) + `agic_subnet_network_contributor` (Network Contributor on its subnet), `skip_service_principal_aad_check` |
+| Toggle | root `deploy_agic` (validated: needs `deploy_appgw && compute_options.aks`) |
 
 **Exactly one routing owner per gateway.** AGIC reconciles listeners, rules,
 backend pools and certificates from the cluster's `Ingress` objects — so the
@@ -60,8 +60,8 @@ moment it is enabled it rewrites (and drops) the platform rules the
 - AGIC (`manage_routing = false`): everything derives from `Ingress` +
   TLS `Secret` in the cluster.
 
-Both are built, so the flip is one line in `envs/prod.tfvars`
-(`deploy_agic = true`) / `envs/prod.bicepparam` (`param deployAgic = true`),
+Both routing modes are built, so the flip is one line in `envs/prod.tfvars`
+(`deploy_agic = true`),
 **once the AKS app ships its Ingress resource and TLS secret**. Until then
 leave it `false`: with AGIC on and no Ingress objects the gateway serves no
 routes (502), and the VMSS rehost backend is no longer wired.
@@ -176,15 +176,15 @@ flowchart LR
 
 ## 7. What ships in code for each option
 
-| Option | Terraform | Bicep | Pipeline target | Sample manifest |
-|---|---|---|---|---|
-| AKS | `modules/aks` | `modules/aks` | `target: aks` | `sample-app/k8s/app.yaml` |
-| Container Apps | `modules/containerapps` | `modules/containerapps` | `target: aca` | `sample-app/aca/app.yaml` |
-| App Service | `modules/appservice` | `modules/appservice` | `target: appservice` | pipeline `az webapp config container set` |
-| VM rehost | `modules/vmss` | `modules/vmss` | `target: vmss` | image baked by Azure Migrate / Packer |
+| Option | Terraform | Pipeline target | Sample manifest |
+|---|---|---|---|
+| AKS | `modules/aks` | `target: aks` | `sample-app/k8s/app.yaml` |
+| Container Apps | `modules/containerapps` | `target: aca` | `sample-app/aca/app.yaml` |
+| App Service | `modules/appservice` | `target: appservice` | pipeline `az webapp config container set` |
+| VM rehost | `modules/vmss` | `target: vmss` | image baked by Azure Migrate / Packer |
 
-Enable via flags — `compute_options` in `infra/terraform/root/*.tfvars`, `deploy*` params in
-`infra/bicep/envs/*.bicepparam`. Only enabled options deploy; costs stay predictable.
+Enable via `compute_options` in `infra/terraform/root/*.tfvars`. Only enabled options deploy;
+costs stay predictable.
 
 ## 8. Decision required from management
 

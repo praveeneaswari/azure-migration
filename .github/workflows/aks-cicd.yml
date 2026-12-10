@@ -1,0 +1,181 @@
+name: AKS sandbox CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "sample-app/**"
+      - ".github/workflows/aks-cicd.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "sample-app/**"
+      - ".github/workflows/aks-cicd.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aks-sandbox-cicd
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test and scan image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r sample-app/requirements.txt pytest
+
+      - name: Run unit tests
+        run: python -m pytest sample-app/tests
+
+      - name: Build image
+        run: docker build --pull --tag "sample-app:${GITHUB_SHA}" ./sample-app
+
+      - name: Scan image for high and critical vulnerabilities
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2
+        with:
+          image-ref: sample-app:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          trivy-config: security/trivy.yaml
+
+  deploy:
+    name: Deploy to private AKS
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    environment: sandbox
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AKS_RESOURCE_GROUP: rg-nw-sandbox-spoke
+      AKS_CLUSTER_NAME: aks-nw-sandbox
+      ACR_RESOURCE_GROUP: rg-nw-sandbox-security
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resolve registry and authenticate
+        shell: bash
+        run: |
+          set -euo pipefail
+          acr_name="$(az acr list --resource-group "$ACR_RESOURCE_GROUP" --query '[0].name' -o tsv)"
+          if [[ -z "$acr_name" || "$acr_name" == "None" ]]; then
+            echo "::error::No ACR found in $ACR_RESOURCE_GROUP."
+            exit 1
+          fi
+          login_server="$(az acr show --name "$acr_name" --query loginServer -o tsv)"
+          az acr login --name "$acr_name"
+          echo "ACR_NAME=$acr_name" >> "$GITHUB_ENV"
+          echo "ACR_LOGIN_SERVER=$login_server" >> "$GITHUB_ENV"
+
+      - name: Build release image
+        run: docker build --pull --tag "$ACR_LOGIN_SERVER/sample-app:${GITHUB_SHA}" ./sample-app
+
+      - name: Scan release image
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2
+        with:
+          image-ref: ${{ env.ACR_LOGIN_SERVER }}/sample-app:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          trivy-config: security/trivy.yaml
+
+      - name: Push image to ACR
+        run: docker push "$ACR_LOGIN_SERVER/sample-app:${GITHUB_SHA}"
+
+      - name: Resolve immutable image digest
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest="$(az acr manifest show \
+            --name "$ACR_NAME" \
+            --repository sample-app \
+            --tag "$GITHUB_SHA" \
+            --query digest -o tsv)"
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::ACR returned an invalid image digest."
+            exit 1
+          fi
+          echo "reference=$ACR_LOGIN_SERVER/sample-app@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Render sandbox manifest
+        id: manifest
+        shell: bash
+        env:
+          IMAGE_REFERENCE: ${{ steps.image.outputs.reference }}
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/aks-sandbox-${GITHUB_RUN_ID}.yaml"
+          sed \
+            -e "s|IMAGE_PLACEHOLDER|${IMAGE_REFERENCE}|g" \
+            -e "s|TAG_PLACEHOLDER|${GITHUB_SHA}|g" \
+            sample-app/k8s/sandbox.yaml > "$manifest"
+          echo "path=$manifest" >> "$GITHUB_OUTPUT"
+          echo "name=aks-sandbox-${GITHUB_RUN_ID}.yaml" >> "$GITHUB_OUTPUT"
+
+      - name: Apply manifest through the private-cluster command API
+        id: apply
+        shell: bash
+        env:
+          MANIFEST_NAME: ${{ steps.manifest.outputs.name }}
+          MANIFEST_PATH: ${{ steps.manifest.outputs.path }}
+        run: |
+          set -euo pipefail
+          cp "$MANIFEST_PATH" "$MANIFEST_NAME"
+          trap 'rm -f "$MANIFEST_NAME"' EXIT
+          az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl apply -f $MANIFEST_NAME" \
+            --file "$MANIFEST_NAME"
+
+      - name: Verify rollout and service
+        run: |
+          az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl rollout status deployment/sample-app -n app --timeout=300s && kubectl get service sample-app -n app"
+
+      - name: Roll back failed rollout
+        if: failure() && steps.apply.outcome == 'success'
+        continue-on-error: true
+        run: |
+          az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl rollout undo deployment/sample-app -n app"
+
+      - name: Add deployment summary
+        if: success()
+        run: |
+          {
+            echo "## AKS sandbox deployment"
+            echo "- Cluster: \`$AKS_CLUSTER_NAME\`"
+            echo "- Namespace: \`app\`"
+            echo "- Image: \`${{ steps.image.outputs.reference }}\`"
+            echo "- Service type: \`ClusterIP\` (internal to the cluster)"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,268 @@
+name: Sandbox infrastructure and app
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Deploy the sandbox or destroy it now
+        type: choice
+        options:
+          - deploy
+          - destroy
+        default: deploy
+        required: true
+      confirm_changes:
+        description: Apply the reviewed Terraform plan (otherwise plan only)
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main' && inputs.operation == 'deploy'
+    runs-on: ubuntu-latest
+    environment: sandbox-plan
+    timeout-minutes: 90
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Initialize Terraform
+        shell: bash
+        run: |
+          terraform -chdir=infra/terraform/root init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=sandbox/landing-zone.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+
+      - name: Validate Terraform
+        run: |
+          terraform fmt -check -recursive infra/terraform
+          terraform -chdir=infra/terraform/root validate
+
+      - name: Plan infrastructure
+        run: |
+          terraform -chdir=infra/terraform/root plan -input=false \
+            -var-file=envs/sandbox.tfvars \
+            -var="deployment_id=${GITHUB_RUN_ID}" \
+            -out=tfplan
+          terraform -chdir=infra/terraform/root show -no-color tfplan
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-terraform-plan
+          path: infra/terraform/root/tfplan
+          if-no-files-found: error
+          retention-days: 1
+
+  apply:
+    if: github.ref == 'refs/heads/main' && inputs.operation == 'deploy' && inputs.confirm_changes
+    needs: plan
+    runs-on: ubuntu-latest
+    environment: sandbox
+    timeout-minutes: 90
+    outputs:
+      applied: ${{ steps.mark.outputs.applied }}
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Initialize Terraform
+        run: |
+          terraform -chdir=infra/terraform/root init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=sandbox/landing-zone.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sandbox-terraform-plan
+          path: infra/terraform/root
+
+      - name: Mark teardown required
+        id: mark
+        run: echo "applied=true" >> "$GITHUB_OUTPUT"
+
+      - name: Apply reviewed infrastructure plan
+        run: terraform -chdir=infra/terraform/root apply -input=false -auto-approve tfplan
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Log in to ACR
+        shell: bash
+        run: |
+          login_server="$(terraform -chdir=infra/terraform/root output -raw acr_login_server)"
+          registry="${login_server%%.*}"
+          sleep 45
+          az acr login --name "$registry"
+          echo "ACR_LOGIN_SERVER=$login_server" >> "$GITHUB_ENV"
+
+      - name: Build and push sample application
+        shell: bash
+        run: |
+          image="sample-app:${GITHUB_SHA}"
+          docker build --tag "$ACR_LOGIN_SERVER/$image" ./sample-app
+          docker push "$ACR_LOGIN_SERVER/$image"
+          echo "SANDBOX_IMAGE=$image" >> "$GITHUB_ENV"
+
+      - name: Plan and apply application image
+        run: |
+          terraform -chdir=infra/terraform/root plan -input=false \
+            -var-file=envs/sandbox.tfvars \
+            -var="deployment_id=${GITHUB_RUN_ID}" \
+            -var="container_image=$SANDBOX_IMAGE" \
+            -var="container_port=8080" \
+            -var="container_probe_path=/healthz" \
+            -out=image-plan
+          terraform -chdir=infra/terraform/root show -no-color image-plan
+          terraform -chdir=infra/terraform/root apply -input=false -auto-approve image-plan
+
+      - name: Verify public application health
+        shell: bash
+        run: |
+          url="$(terraform -chdir=infra/terraform/root output -raw public_url)"
+          echo "Public sandbox endpoint: $url"
+          curl --fail --retry 20 --retry-connrefused \
+            --retry-delay 15 --max-time 10 "$url/healthz"
+          echo "SANDBOX_URL=$url" >> "$GITHUB_ENV"
+
+      - name: Start the three-hour expiry window
+        run: |
+          terraform -chdir=infra/terraform/root plan -input=false \
+            -var-file=envs/sandbox.tfvars \
+            -var="deployment_id=${GITHUB_RUN_ID}-ready" \
+            -var="container_image=$SANDBOX_IMAGE" \
+            -var="container_port=8080" \
+            -var="container_probe_path=/healthz" \
+            -out=expiry-plan
+          terraform -chdir=infra/terraform/root show -no-color expiry-plan
+          terraform -chdir=infra/terraform/root apply -input=false -auto-approve expiry-plan
+
+      - name: Add endpoint to run summary
+        run: |
+          echo "Sandbox endpoint: ${SANDBOX_URL}" >> "$GITHUB_STEP_SUMMARY"
+
+  destroy_now:
+    if: github.ref == 'refs/heads/main' && inputs.operation == 'destroy' && inputs.confirm_changes
+    runs-on: ubuntu-latest
+    environment: sandbox-destroy
+    timeout-minutes: 60
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+      - name: Initialize Terraform
+        run: |
+          terraform -chdir=infra/terraform/root init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=sandbox/landing-zone.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+      - name: Plan destruction
+        run: |
+          terraform -chdir=infra/terraform/root plan -destroy -input=false \
+            -var-file=envs/sandbox.tfvars \
+            -out=destroy-plan
+          terraform -chdir=infra/terraform/root show -no-color destroy-plan
+      - name: Destroy sandbox
+        run: terraform -chdir=infra/terraform/root apply -input=false -auto-approve destroy-plan
+
+  destroy_after_three_hours:
+    if: always() && github.ref == 'refs/heads/main' && inputs.operation == 'deploy' && needs.apply.outputs.applied == 'true'
+    needs: apply
+    runs-on: ubuntu-latest
+    environment: sandbox-destroy
+    timeout-minutes: 235
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+      - name: Wait for three-hour sandbox window
+        run: sleep 10800
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Initialize Terraform
+        run: |
+          terraform -chdir=infra/terraform/root init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=sandbox/landing-zone.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+      - name: Destroy sandbox
+        run: |
+          terraform -chdir=infra/terraform/root destroy -input=false -auto-approve \
+            -var-file=envs/sandbox.tfvars

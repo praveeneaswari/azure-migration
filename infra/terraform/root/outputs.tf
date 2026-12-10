@@ -1,9 +1,9 @@
 output "resource_group_names" {
   value = {
-    hub        = azurerm_resource_group.hub.name
-    spoke      = azurerm_resource_group.spoke.name
-    security   = azurerm_resource_group.security.name
-    monitoring = azurerm_resource_group.monitoring.name
+    hub        = local.hub_rg_name
+    spoke      = local.spoke_rg_name
+    security   = local.security_rg_name
+    monitoring = local.monitoring_rg_name
   }
 }
 
@@ -73,8 +73,15 @@ output "appgw_hostname" {
 }
 
 output "public_url" {
-  description = "Customer-facing URL (null when the gateway is off)."
-  value       = try("https://${module.appgateway[0].hostname}", null)
+  description = "Trusted HTTPS endpoint for the sandbox app, or the configured gateway endpoint."
+  value = var.environment == "sandbox" && var.compute_options.containerapps ? "https://${module.containerapps[0].app_fqdn}" : (
+    var.deploy_appgw ? (local.appgw_hostname != "" ? "https://${local.appgw_hostname}" : "https://${module.appgateway[0].public_ip}") : null
+  )
+}
+
+output "sandbox_expires_at" {
+  description = "UTC expiration time used by the independent scheduled cleanup workflow."
+  value       = try(time_offset.sandbox_expires_at[0].rfc3339, null)
 }
 
 output "dns_zone_name" {

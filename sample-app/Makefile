@@ -17,7 +17,7 @@ fmt: ## format app code
 	black app.py tests/ || true
 	isort app.py tests/ || true
 
-validate: ## terraform/bicep validation (infra/)
+validate: ## Terraform validation (infra/)
 	terraform -chdir=../infra/terraform/root fmt -check -recursive
 	terraform -chdir=../infra/terraform/root validate || true
 

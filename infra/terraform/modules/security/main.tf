@@ -27,6 +27,14 @@ variable "defender_plans" {
   })
 }
 
+variable "policy_definition_ids" {
+  type = object({
+    deny_public_nic_ip      = string
+    deny_blob_public_access = string
+    require_tags            = string
+  })
+}
+
 data "azurerm_client_config" "current" {}
 
 # --- Key Vault (RBAC, purge protected) ------------------------------------
@@ -57,14 +65,14 @@ resource "azurerm_role_assignment" "kv_secrets_officer" {
 # omits them rather than failing at apply time.
 
 resource "azurerm_container_registry" "main" {
-  name                          = "acr${var.name_prefix}${substr(data.azurerm_client_config.current.subscription_id, 0, 6)}"
+  name                          = "acr${replace(var.name_prefix, "-", "")}${substr(data.azurerm_client_config.current.subscription_id, 0, 6)}"
   resource_group_name           = var.rg_name
   location                      = var.location
   sku                           = var.name_prefix == "nw-prod" ? "Premium" : "Standard"
   admin_enabled                 = false # no admin creds — managed identity / OIDC pull only
   public_network_access_enabled = true  # pipeline pushes via OIDC; tighten with private endpoint later
   quarantine_policy_enabled     = var.name_prefix == "nw-prod"
-  export_policy_enabled         = var.name_prefix == "nw-prod"
+  export_policy_enabled         = true
   trust_policy_enabled          = var.name_prefix == "nw-prod" # image signing (cosign flow)
   retention_policy_in_days      = var.name_prefix == "nw-prod" ? 30 : null
   zone_redundancy_enabled       = var.name_prefix == "nw-prod" ? true : false
@@ -73,96 +81,22 @@ resource "azurerm_container_registry" "main" {
 
 # --- Azure Policy baseline (docs/05 §1, deploy gate) ----------------------
 
-resource "azurerm_policy_definition" "deny_public_nic_ip" {
-  name         = "deny-public-nic-ip"
-  policy_type  = "Custom"
-  mode         = "All"
-  display_name = "Deny public IP on NICs"
-  description  = "Workload NICs must not carry public IPs (egress via firewall only)."
-  policy_rule  = <<RULE
-    {
-      "if": {
-        "allOf": [
-          { "field": "type", "equals": "Microsoft.Network/networkInterfaces" },
-          { "field": "Microsoft.Network/networkInterfaces/ipconfigurations[*].publicIpAddress.id", "notEquals": "" }
-        ]
-      },
-      "then": { "effect": "deny" }
-    }
-  RULE
-}
-
-resource "azurerm_policy_definition" "deny_blob_public_access" {
-  name         = "deny-blob-public-access"
-  policy_type  = "Custom"
-  mode         = "Indexed"
-  display_name = "Deny public blob access"
-  description  = "Storage accounts must not allow blob public access."
-  policy_rule  = <<RULE
-    {
-      "if": {
-        "allOf": [
-          { "field": "type", "equals": "Microsoft.Storage/storageAccounts" },
-          { "field": "Microsoft.Storage/storageAccounts/allowBlobPublicAccess", "notEquals": "false" }
-        ]
-      },
-      "then": { "effect": "deny" }
-    }
-  RULE
-}
-
-resource "azurerm_policy_definition" "require_tags" {
-  name         = "require-standard-tags"
-  policy_type  = "Custom"
-  mode         = "Indexed"
-  display_name = "Require environment + owner tags"
-  description  = "Every resource must carry environment and owner tags."
-  policy_rule  = <<RULE
-    {
-      "if": { "field": "tags['environment']", "exists": "false" },
-      "then": {
-        "effect": "audit",
-        "details": { "field": "tags['owner']", "exists": "true" }
-      }
-    }
-  RULE
-}
-
-resource "azurerm_policy_definition" "deny_disabled_diagnostics" {
-  name         = "deny-disabled-diagnostics"
-  policy_type  = "Custom"
-  mode         = "Indexed"
-  display_name = "Deny disabled diagnostic settings"
-  description  = "Key diagnostic-capable resources must ship logs to Log Analytics."
-  policy_rule  = <<RULE
-    {
-      "if": {
-        "allOf": [
-          { "field": "type", "equals": "Microsoft.KeyVault/vaults" },
-          { "field": "Microsoft.Insights/diagnosticSettings/logs[*].enabled", "equals": "false" }
-        ]
-      },
-      "then": { "effect": "audit" }
-    }
-  RULE
-}
-
 resource "azurerm_resource_group_policy_assignment" "baseline" {
   name                 = "baseline-${var.name_prefix}"
   resource_group_id    = var.spoke_rg_id # wired from root
-  policy_definition_id = azurerm_policy_definition.deny_public_nic_ip.id
+  policy_definition_id = var.policy_definition_ids.deny_public_nic_ip
 }
 
 resource "azurerm_resource_group_policy_assignment" "baseline_blob" {
   name                 = "baseline-blob-${var.name_prefix}"
   resource_group_id    = var.spoke_rg_id
-  policy_definition_id = azurerm_policy_definition.deny_blob_public_access.id
+  policy_definition_id = var.policy_definition_ids.deny_blob_public_access
 }
 
 resource "azurerm_resource_group_policy_assignment" "baseline_tags" {
   name                 = "baseline-tags-${var.name_prefix}"
   resource_group_id    = var.spoke_rg_id
-  policy_definition_id = azurerm_policy_definition.require_tags.id
+  policy_definition_id = var.policy_definition_ids.require_tags
 }
 
 variable "spoke_rg_id" {
@@ -201,16 +135,6 @@ resource "azurerm_monitor_diagnostic_setting" "kv" {
 
   enabled_log {
     category = "AuditEvent"
-  }
-}
-
-resource "azurerm_monitor_diagnostic_setting" "acr" {
-  name                       = "diag-${var.name_prefix}-acr"
-  target_resource_id         = azurerm_container_registry.main.id
-  log_analytics_workspace_id = var.log_analytics_id
-
-  enabled_log {
-    category = "ContainerRegistryInventory"
   }
 }
 
