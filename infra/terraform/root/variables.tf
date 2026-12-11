@@ -61,6 +61,29 @@ variable "deploy_agic" {
   }
 }
 
+variable "deploy_aks_app_routing" {
+  description = "Enable the AKS-managed Gateway API application routing implementation."
+  type        = bool
+  default     = false
+}
+
+variable "deploy_aks_private_app_endpoint" {
+  description = "Create private DNS for the sample app's internal load balancer."
+  type        = bool
+  default     = false
+}
+
+variable "aks_app_routing_private_ip" {
+  description = "Reserved private frontend IP for the AKS sample app."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.aks_app_routing_private_ip == "" || can(cidrhost("${var.aks_app_routing_private_ip}/32", 0))
+    error_message = "aks_app_routing_private_ip must be empty or a valid IPv4 address."
+  }
+}
+
 variable "location" {
   description = "Primary Azure region (primary region for all envs; DR uses paired region)."
   type        = string

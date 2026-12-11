@@ -39,6 +39,14 @@ output "aks_cluster_name" {
   value = try(module.aks[0].cluster_name, null)
 }
 
+output "aks_app_private_hostname" {
+  value = var.deploy_aks_private_app_endpoint ? local.aks_app_hostname : null
+}
+
+output "aks_app_private_ip" {
+  value = var.deploy_aks_private_app_endpoint ? var.aks_app_routing_private_ip : null
+}
+
 output "aca_environment_id" {
   value = try(module.containerapps[0].environment_id, null)
 }
@@ -73,7 +81,7 @@ output "appgw_hostname" {
 }
 
 output "public_url" {
-  description = "Trusted HTTPS endpoint for the sandbox app, or the configured gateway endpoint."
+  description = "Public HTTPS endpoint, when a public frontend is enabled."
   value = var.environment == "sandbox" && var.compute_options.containerapps ? "https://${module.containerapps[0].app_fqdn}" : (
     var.deploy_appgw ? (local.appgw_hostname != "" ? "https://${local.appgw_hostname}" : "https://${module.appgateway[0].public_ip}") : null
   )

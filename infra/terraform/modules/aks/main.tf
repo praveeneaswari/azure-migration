@@ -254,12 +254,11 @@ resource "azurerm_role_assignment" "agic_subnet_network_contributor" {
 
 # Federated identity: let the "app" KSA pull KV secrets without secrets in Git
 resource "azurerm_federated_identity_credential" "app" {
-  name                = "fic-${var.name_prefix}-app"
-  resource_group_name = var.rg_name
-  parent_id           = azurerm_user_assigned_identity.app.id
-  audience            = ["api://AzureADTokenExchange"]
-  issuer              = azurerm_kubernetes_cluster.main.oidc_issuer_url
-  subject             = "system:serviceaccount:app:app-sa"
+  name                      = "fic-${var.name_prefix}-app"
+  user_assigned_identity_id = azurerm_user_assigned_identity.app.id
+  audience                  = ["api://AzureADTokenExchange"]
+  issuer                    = azurerm_kubernetes_cluster.main.oidc_issuer_url
+  subject                   = "system:serviceaccount:app:app-sa"
 }
 
 resource "azurerm_user_assigned_identity" "app" {

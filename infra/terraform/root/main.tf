@@ -24,7 +24,9 @@ locals {
   # dns module never has to know about the gateway (no dns <-> appgw cycle).
   appgw_hostname = var.appgw_hostname != null ? var.appgw_hostname : "www.${var.dns_zone_name}"
   # record name relative to the apex ('' = apex record)
-  appgw_dns_name = local.appgw_hostname == var.dns_zone_name ? "" : trimsuffix(local.appgw_hostname, ".${var.dns_zone_name}")
+  appgw_dns_name   = local.appgw_hostname == var.dns_zone_name ? "" : trimsuffix(local.appgw_hostname, ".${var.dns_zone_name}")
+  aks_app_dns_zone = "${local.name_prefix}.internal"
+  aks_app_hostname = "sample-app.${local.aks_app_dns_zone}"
 
   sandbox_resource_group_names = {
     hub        = "rg-${local.name_prefix}-hub"
@@ -146,6 +148,26 @@ resource "azurerm_role_assignment" "github_actions_acr_push" {
   skip_service_principal_aad_check = true
 }
 
+resource "azurerm_role_assignment" "github_actions_acr_reader" {
+  count = var.environment == "sandbox" && var.compute_options.aks && var.github_actions_principal_id != "" ? 1 : 0
+
+  scope                            = module.security.acr_id
+  role_definition_name             = "Reader"
+  principal_id                     = var.github_actions_principal_id
+  principal_type                   = "ServicePrincipal"
+  skip_service_principal_aad_check = true
+}
+
+resource "azurerm_role_assignment" "github_actions_aks_command" {
+  count = var.environment == "sandbox" && var.compute_options.aks && var.github_actions_principal_id != "" ? 1 : 0
+
+  scope                            = module.aks[0].cluster_id
+  role_definition_name             = "Contributor"
+  principal_id                     = var.github_actions_principal_id
+  principal_type                   = "ServicePrincipal"
+  skip_service_principal_aad_check = true
+}
+
 # --- 4. Network (hub + spoke VNets, NSGs, UDRs, WAF) ----------------------
 
 module "network" {
@@ -237,6 +259,60 @@ module "aks" {
   deploy_agic     = var.deploy_agic
   appgw_id        = try(module.appgateway[0].id, null)
   appgw_subnet_id = module.network.spoke_subnet_ids["appgw"]
+}
+
+resource "azapi_update_resource" "aks_app_routing" {
+  count = var.compute_options.aks ? 1 : 0
+
+  type        = "Microsoft.ContainerService/managedClusters@2026-03-01"
+  resource_id = module.aks[0].cluster_id
+  body = {
+    properties = {
+      ingressProfile = {
+        gatewayAPI = {
+          installation = var.deploy_aks_app_routing ? "Standard" : "Disabled"
+        }
+        webAppRouting = {
+          gatewayAPIImplementations = {
+            appRoutingIstio = {
+              mode = var.deploy_aks_app_routing ? "Enabled" : "Disabled"
+            }
+          }
+        }
+      }
+    }
+  }
+  response_export_values = ["properties.ingressProfile"]
+
+  depends_on = [module.aks]
+}
+
+resource "azurerm_private_dns_zone" "aks_app" {
+  count = var.deploy_aks_private_app_endpoint ? 1 : 0
+
+  name                = local.aks_app_dns_zone
+  resource_group_name = local.hub_rg_name
+  tags                = local.base_tags
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "aks_app" {
+  count = var.deploy_aks_private_app_endpoint ? 1 : 0
+
+  name                  = "${local.name_prefix}-aks-app"
+  resource_group_name   = local.hub_rg_name
+  private_dns_zone_name = azurerm_private_dns_zone.aks_app[0].name
+  virtual_network_id    = module.network.spoke_vnet_id
+  registration_enabled  = false
+}
+
+resource "azurerm_private_dns_a_record" "aks_app" {
+  count = var.deploy_aks_private_app_endpoint ? 1 : 0
+
+  name                = "sample-app"
+  zone_name           = azurerm_private_dns_zone.aks_app[0].name
+  resource_group_name = local.hub_rg_name
+  ttl                 = 300
+  records             = [var.aks_app_routing_private_ip]
 }
 
 module "containerapps" {

@@ -45,9 +45,25 @@ spec:
         - name: app
           image: IMAGE_PLACEHOLDER
           imagePullPolicy: IfNotPresent
+          command:
+            - gunicorn
+          args:
+            - --bind
+            - 0.0.0.0:8443
+            - --workers
+            - "2"
+            - --threads
+            - "4"
+            - --timeout
+            - "30"
+            - --certfile
+            - /etc/sample-app/tls/tls.crt
+            - --keyfile
+            - /etc/sample-app/tls/tls.key
+            - app:app
           ports:
-            - containerPort: 8080
-              name: http
+            - containerPort: 8443
+              name: https
           env:
             - name: APP_ENV
               value: sandbox
@@ -68,21 +84,29 @@ spec:
           readinessProbe:
             httpGet:
               path: /readyz
-              port: 8080
+              port: 8443
+              scheme: HTTPS
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 8080
+              port: 8443
+              scheme: HTTPS
             initialDelaySeconds: 15
             periodSeconds: 30
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: tls
+              mountPath: /etc/sample-app/tls
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: tls
+          secret:
+            secretName: sample-app-tls
 ---
 apiVersion: v1
 kind: Service
@@ -91,11 +115,16 @@ metadata:
   namespace: app
   labels:
     app.kubernetes.io/name: sample-app
+  annotations:
+    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+    service.beta.kubernetes.io/azure-load-balancer-ipv4: "APP_ROUTING_PRIVATE_IP_PLACEHOLDER"
 spec:
-  type: ClusterIP
+  type: LoadBalancer
+  loadBalancerSourceRanges:
+    - 172.23.0.0/16
   selector:
     app.kubernetes.io/name: sample-app
   ports:
-    - name: http
-      port: 80
-      targetPort: 8080
+    - name: https
+      port: 443
+      targetPort: 8443
