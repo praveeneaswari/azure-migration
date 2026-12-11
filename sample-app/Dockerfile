@@ -16,7 +16,7 @@ WORKDIR /app
 
 # Dependencies first (layer caching)
 COPY requirements.txt .
-RUN pip install --no-cache-dir --require-hashes=false -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
 
