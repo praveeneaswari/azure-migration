@@ -100,3 +100,22 @@ output "dns_name_servers" {
   description = "Delegate the domain at the registrar to these."
   value       = try(module.dns[0].name_servers, [])
 }
+
+# --- SSH ---------------------------------------------------------------------
+# One key for every Linux host the stack builds (VM / VMSS / AKS node pools).
+
+output "ssh_admin_username" {
+  description = "Linux admin user provisioned at build time on every VM, VMSS and AKS node."
+  value       = local.ssh_admin_username
+}
+
+output "ssh_public_key" {
+  description = "Public key installed at build time on every Linux compute resource."
+  value       = local.ssh_public_key
+}
+
+output "ssh_private_key" {
+  description = "Private half of the auto-generated pair — only set when var.ssh.public_key was left null, and stored in state either way. Export it immediately after apply: terraform output -raw ssh_private_key > key.pem && chmod 600 key.pem"
+  value       = try(tls_private_key.ssh[0].private_key_openssh, null)
+  sensitive   = true
+}

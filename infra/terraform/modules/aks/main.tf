@@ -47,6 +47,21 @@ variable "admin_group_object_ids" {
   default     = []
 }
 
+# --- SSH (wired from root var.ssh; keep in step with modules/vmss) ----------
+# Node SSH is a separate control from cluster auth: local_account_disabled
+# gates kubectl/API access, linux_profile gates the node VMs' authorized_keys.
+
+variable "ssh_admin_username" {
+  type        = string
+  default     = "azureadmin"
+  description = "Linux admin user on the cluster nodes."
+}
+
+variable "ssh_public_key" {
+  type        = string
+  description = "OpenSSH public key installed on every node at build time."
+}
+
 # --- AGIC (docs/03 §2) — ingress via the platform App Gateway --------------
 # Off by default: AGIC takes over the gateway's listeners/rules (see
 # modules/appgateway manage_routing), so exactly one routing owner per
@@ -96,6 +111,18 @@ resource "azurerm_kubernetes_cluster" "main" {
   automatic_upgrade_channel         = "patch"     # node OS + control plane patches
   node_os_upgrade_channel           = "NodeImage" # AKS-managed node image refresh
   local_account_disabled            = true        # Entra-only auth (az aks get-credentials)
+
+  # Node SSH key. Without this block AKS mints its own pair and discards the
+  # private half, so the node VMs end up with an authorized_keys entry nobody
+  # holds — which is exactly how an unreachable scale set happens. This is
+  # deliberately set here rather than left to the platform default.
+  linux_profile {
+    admin_username = var.ssh_admin_username
+
+    ssh_key {
+      key_data = var.ssh_public_key
+    }
+  }
 
   network_profile {
     network_plugin      = "azure"

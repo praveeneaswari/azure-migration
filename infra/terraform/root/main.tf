@@ -40,9 +40,26 @@ locals {
   security_rg_name   = var.environment == "sandbox" ? data.azurerm_resource_group.sandbox["security"].name : azurerm_resource_group.security[0].name
   monitoring_rg_name = var.environment == "sandbox" ? data.azurerm_resource_group.sandbox["monitoring"].name : azurerm_resource_group.monitoring[0].name
   spoke_rg_id        = var.environment == "sandbox" ? data.azurerm_resource_group.sandbox["spoke"].id : azurerm_resource_group.spoke[0].id
+
+  # --- SSH: single source of truth for every Linux compute resource --------
+  # Resolved once here so any VM / VMSS / AKS module only needs two variables
+  # and a future compute option inherits key management for free.
+  ssh_admin_username = var.ssh.admin_username
+  ssh_public_key     = var.ssh.public_key != null ? var.ssh.public_key : try(tls_private_key.ssh[0].public_key_openssh, null)
 }
 
 data "azurerm_client_config" "current" {}
+
+# Minted only when the operator has not supplied a public key, so a fresh
+# environment always comes up with a key somebody actually holds. The private
+# half is exported on the sensitive `ssh_private_key` output — grab it straight
+# after apply with `terraform output -raw ssh_private_key > key.pem`.
+resource "tls_private_key" "ssh" {
+  count = var.ssh.public_key == null ? 1 : 0
+
+  algorithm = "RSA"
+  rsa_bits  = 4096
+}
 
 # Each deployment gets a fixed expiry in state so an independent scheduled
 # workflow can clean up even if the workflow that applied it is cancelled.
@@ -264,6 +281,10 @@ module "aks" {
   admin_principal_object_id = data.azurerm_client_config.current.object_id
   sandbox                   = var.environment == "sandbox"
 
+  # Build-time SSH (var.ssh) — nodes get a key we hold, not an AKS discard.
+  ssh_admin_username = local.ssh_admin_username
+  ssh_public_key     = local.ssh_public_key
+
   # AGIC (docs/03 §2): only when the gateway exists AND AGIC is the chosen
   # routing owner — the module drops its platform rules accordingly.
   deploy_agic     = var.deploy_agic
@@ -382,6 +403,10 @@ module "vmss" {
   vm_sku           = var.vm_sku
   key_vault_id     = module.security.key_vault_id
   log_analytics_id = module.monitoring.log_analytics_workspace_id
+
+  # Build-time SSH (var.ssh) — same key as every other Linux host.
+  ssh_admin_username = local.ssh_admin_username
+  ssh_public_key     = local.ssh_public_key
 }
 
 # --- 8. API gateway (docs/10) — APIM fronts the sample app -------------------

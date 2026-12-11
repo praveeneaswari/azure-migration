@@ -25,6 +25,18 @@ variable "instances" {
 variable "key_vault_id" { type = string }
 variable "log_analytics_id" { type = string }
 
+# --- SSH (wired from root var.ssh; keep in step with modules/aks) -----------
+variable "ssh_admin_username" {
+  type        = string
+  default     = "azureadmin"
+  description = "Linux admin user on the scale set instances."
+}
+
+variable "ssh_public_key" {
+  type        = string
+  description = "OpenSSH public key installed on every instance at build time."
+}
+
 data "azurerm_client_config" "current" {}
 
 # --- Image: baseline hardened image (replace with Packer/Azure Migrate) ----
@@ -69,9 +81,17 @@ resource "azurerm_linux_virtual_machine_scale_set" "main" {
   sku                 = var.vm_sku
   instances           = var.instances
   zones               = ["1", "2", "3"] # spread across AZs
-  admin_username      = "azureadmin"
+  admin_username      = var.ssh_admin_username
 
-  disable_password_authentication = true # SSH keys only (Bastion)
+  # SSH keys only — a password would be a second, weaker way in (Bastion path).
+  # Required: with disable_password_authentication = true azurerm rejects a
+  # scale set that carries no admin_ssh_key at all.
+  disable_password_authentication = true
+
+  admin_ssh_key {
+    username   = var.ssh_admin_username
+    public_key = var.ssh_public_key
+  }
 
   identity {
     type         = "UserAssigned"

@@ -195,6 +195,34 @@ variable "vm_sku" {
   default     = "Standard_D4s_v5"
 }
 
+# --- SSH access for Linux compute -------------------------------------------
+# One knob for every Linux host this stack builds: standalone VMs, VM scale
+# sets and AKS node pools all read from it. A newly added compute module only
+# has to accept `ssh_admin_username` + `ssh_public_key` and forward them here.
+#
+#   ssh = { public_key = "ssh-rsa AAAA... ci@runner" }  # bring your own key
+#   ssh = {}                                            # mint one at apply
+#
+# When public_key is null a fresh RSA-4096 pair is generated during apply and
+# the private half is exposed on the `ssh_private_key` output (sensitive).
+# Never build Linux compute without an explicit key: AKS with no linux_profile
+# auto-generates one and DISCARDS the private half, which is how a cluster ends
+# up with node VMs nobody holds the key for.
+
+variable "ssh" {
+  description = "SSH settings applied at build time to every Linux compute resource (VM, VMSS, AKS node pools)."
+  type = object({
+    admin_username = optional(string, "azureadmin")
+    public_key     = optional(string, null)
+  })
+  default = {}
+
+  validation {
+    condition     = var.ssh.public_key == null || can(regex("^ssh-(rsa|ed25519) |^ecdsa-sha2-", var.ssh.public_key))
+    error_message = "ssh.public_key must be an OpenSSH public key (ssh-rsa / ssh-ed25519 / ecdsa-sha2-*)."
+  }
+}
+
 variable "aks_node_count" {
   type    = number
   default = 3

@@ -169,6 +169,28 @@ Use Terraform locally with the remote backend. Run
 only then apply. The plan includes AKS and its shared landing-zone dependencies,
 not just the cluster resource.
 
+### SSH access to Linux compute
+
+Every Linux host this stack builds — standalone VMs, VM scale sets, AKS node
+pools — takes its credentials from the single `ssh` block in the env tfvars
+(`root/variables.tf`). A newly added compute module only has to accept
+`ssh_admin_username` + `ssh_public_key` and forward them, and it inherits key
+management for free.
+
+`sandbox.tfvars` pins your own public key, so the matching private key
+(`ssh-rsa.pem`) authenticates everywhere the stack builds Linux. Any other env
+that leaves `public_key` unset gets a fresh RSA-4096 pair minted at apply time —
+export the private half straight away, because it also lives in state:
+
+```powershell
+terraform output -raw ssh_private_key > key.pem
+icacls key.pem /inheritance:r /grant:r "$env:USERNAME:R"   # Windows OpenSSH refuses an over-permissive key
+```
+
+Never build Linux compute without an explicit key: AKS with no `linux_profile`
+generates its own pair and discards the private half, which leaves node VMs
+nobody holds the key for.
+
 ## 5. Demo toggles (enable → show → turn OFF again)
 
 Edit `sandbox.tfvars` — flip a flag, apply, demo,

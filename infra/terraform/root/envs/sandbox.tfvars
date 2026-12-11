@@ -41,6 +41,20 @@ deployment_id = "aks-sandbox-20261211"
 # GitHub Actions service-principal object ID for sandbox image deployment.
 github_actions_principal_id = "8359ce06-e642-451b-8fa5-9d87bf769c83"
 
+# --- SSH (root var.ssh → every Linux build: VM, VMSS, AKS nodes) ------------
+# Pinned to the operator's key so `ssh-rsa.pem` (the private half) authenticates
+# everywhere this stack builds Linux, instead of each platform minting its own
+# key and throwing the private half away. The public key is safe to commit; the
+# private key stays local and is gitignored.
+#
+# To let Terraform mint the pair instead, set public_key = null and export it
+# immediately after apply:
+#   terraform output -raw ssh_private_key > key.pem && chmod 600 key.pem
+ssh = {
+  admin_username = "azureadmin"
+  public_key     = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCtLTNGul4H9bCJHzon+TSTkaWxb8LrirnyPzSHyrf415ZyG+ysnq4UnDnBi86cBFG/5cLLXhDIj9qLF0HIaDilPkMI3qF1GzO6B9d3egMtkTg5tUacmby3c0Hioj0dnWg4CB+QL4ndoCvjxVjiL4JoTNkyCr92JSDPRK683D1m1t1TOJFFWzR5CMdvyhSId3QTJng6fYCgkZM79a7AoHMB3SdewBlTTJpVpXR434n5NupjUGnGUHzmZCBBZ3jikvHnxAgiOS2jJ1qpmQHikTMr416AoFyBBKSjh5PU5f/sLGpchSxA99/ub0M34MQPFM/AeGEDfQSAKirCz9sRd1ryMRh2eGYgyx9jWKogWlibV2v0ijTKlb+EoRHjnGDfHSAfLH35T4xdkUopD1GdY1pOVxD9Ymz9VeMXWUBcULmRs3jkR/g4vA+tl5gni78uWx/r0ae50O0pgVeq8NTNWYtdsHMvI6sCQgYzUFX8OXmwO/DBtL+8ByNDiIEnmk+ZLkk="
+}
+
 # --- Expensive platform pieces: OFF unless noted -------------------------
 # firewall ≈ $1.15/hr (~$840/mo) — flip true for a 2-4h demo (~$5), then off
 # connectivity (VPN gw) ≈ $0.19/hr (~$137/mo) — creation takes 30-45 min
