@@ -222,6 +222,13 @@ resource "azurerm_role_assignment" "acr_pull" {
   principal_id         = azurerm_kubernetes_cluster.main.kubelet_identity[0].object_id
 }
 
+resource "azurerm_role_assignment" "node_subnet_network_contributor" {
+  scope                            = var.node_subnet_id
+  role_definition_name             = "Network Contributor"
+  principal_id                     = azurerm_kubernetes_cluster.main.identity[0].principal_id
+  skip_service_principal_aad_check = true
+}
+
 resource "azurerm_role_assignment" "kv_secrets_user" {
   scope                = var.key_vault_id
   role_definition_name = "Key Vault Secrets User"
@@ -254,12 +261,11 @@ resource "azurerm_role_assignment" "agic_subnet_network_contributor" {
 
 # Federated identity: let the "app" KSA pull KV secrets without secrets in Git
 resource "azurerm_federated_identity_credential" "app" {
-  name                = "fic-${var.name_prefix}-app"
-  resource_group_name = var.rg_name
-  parent_id           = azurerm_user_assigned_identity.app.id
-  audience            = ["api://AzureADTokenExchange"]
-  issuer              = azurerm_kubernetes_cluster.main.oidc_issuer_url
-  subject             = "system:serviceaccount:app:app-sa"
+  name                      = "fic-${var.name_prefix}-app"
+  user_assigned_identity_id = azurerm_user_assigned_identity.app.id
+  audience                  = ["api://AzureADTokenExchange"]
+  issuer                    = azurerm_kubernetes_cluster.main.oidc_issuer_url
+  subject                   = "system:serviceaccount:app:app-sa"
 }
 
 resource "azurerm_user_assigned_identity" "app" {

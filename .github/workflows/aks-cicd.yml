@@ -46,7 +46,7 @@ jobs:
         run: docker build --pull --tag "sample-app:${GITHUB_SHA}" ./sample-app
 
       - name: Scan image for high and critical vulnerabilities
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: sample-app:${{ github.sha }}
           severity: HIGH,CRITICAL
@@ -55,7 +55,7 @@ jobs:
 
   deploy:
     name: Deploy to private AKS
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' || (github.ref == 'refs/heads/main' && github.event_name != 'pull_request')
     needs: test
     runs-on: ubuntu-latest
     environment: sandbox
@@ -66,7 +66,9 @@ jobs:
     env:
       AKS_RESOURCE_GROUP: rg-nw-sandbox-spoke
       AKS_CLUSTER_NAME: aks-nw-sandbox
-      ACR_RESOURCE_GROUP: rg-nw-sandbox-security
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      APP_HOSTNAME: sample-app.nw-sandbox.internal
+      APP_ROUTING_PRIVATE_IP: 172.23.15.250
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,21 +84,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          acr_name="$(az acr list --resource-group "$ACR_RESOURCE_GROUP" --query '[0].name' -o tsv)"
-          if [[ -z "$acr_name" || "$acr_name" == "None" ]]; then
-            echo "::error::No ACR found in $ACR_RESOURCE_GROUP."
+          if [[ -z "$ACR_NAME" ]]; then
+            echo "::error::Set the ACR_NAME repository variable."
             exit 1
           fi
-          login_server="$(az acr show --name "$acr_name" --query loginServer -o tsv)"
-          az acr login --name "$acr_name"
-          echo "ACR_NAME=$acr_name" >> "$GITHUB_ENV"
+          login_server="$(az acr show --name "$ACR_NAME" --query loginServer -o tsv)"
+          az acr login --name "$ACR_NAME"
           echo "ACR_LOGIN_SERVER=$login_server" >> "$GITHUB_ENV"
 
       - name: Build release image
         run: docker build --pull --tag "$ACR_LOGIN_SERVER/sample-app:${GITHUB_SHA}" ./sample-app
 
       - name: Scan release image
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.ACR_LOGIN_SERVER }}/sample-app:${{ github.sha }}
           severity: HIGH,CRITICAL
@@ -111,10 +111,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          digest="$(az acr manifest show \
+          digest="$(az acr repository show \
             --name "$ACR_NAME" \
-            --repository sample-app \
-            --tag "$GITHUB_SHA" \
+            --image "sample-app:$GITHUB_SHA" \
             --query digest -o tsv)"
           if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
             echo "::error::ACR returned an invalid image digest."
@@ -133,41 +132,158 @@ jobs:
           sed \
             -e "s|IMAGE_PLACEHOLDER|${IMAGE_REFERENCE}|g" \
             -e "s|TAG_PLACEHOLDER|${GITHUB_SHA}|g" \
+            -e "s|APP_ROUTING_PRIVATE_IP_PLACEHOLDER|${APP_ROUTING_PRIVATE_IP}|g" \
             sample-app/k8s/sandbox.yaml > "$manifest"
           echo "path=$manifest" >> "$GITHUB_OUTPUT"
           echo "name=aks-sandbox-${GITHUB_RUN_ID}.yaml" >> "$GITHUB_OUTPUT"
+
+      - name: Generate self-signed TLS secret manifest
+        id: deployment
+        shell: bash
+        env:
+          MANIFEST_PATH: ${{ steps.manifest.outputs.path }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cert="$RUNNER_TEMP/sample-app.crt"
+          key="$RUNNER_TEMP/sample-app.key"
+          deployment="$RUNNER_TEMP/aks-deployment-${GITHUB_RUN_ID}.yaml"
+          trap 'rm -f "$cert" "$key"' EXIT
+
+          openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+            -keyout "$key" \
+            -out "$cert" \
+            -subj "/CN=$APP_HOSTNAME" \
+            -addext "subjectAltName=DNS:$APP_HOSTNAME"
+
+          cat "$MANIFEST_PATH" > "$deployment"
+          printf '\n---\n' >> "$deployment"
+          printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: sample-app-tls\n  namespace: app\ntype: kubernetes.io/tls\ndata:\n  tls.crt: %s\n  tls.key: %s\n' \
+            "$(base64 -w 0 "$cert")" \
+            "$(base64 -w 0 "$key")" >> "$deployment"
+          chmod 600 "$deployment"
+
+          echo "path=$deployment" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$deployment")" >> "$GITHUB_OUTPUT"
 
       - name: Apply manifest through the private-cluster command API
         id: apply
         shell: bash
         env:
-          MANIFEST_NAME: ${{ steps.manifest.outputs.name }}
-          MANIFEST_PATH: ${{ steps.manifest.outputs.path }}
+          MANIFEST_NAME: ${{ steps.deployment.outputs.name }}
+          MANIFEST_PATH: ${{ steps.deployment.outputs.path }}
         run: |
           set -euo pipefail
           cp "$MANIFEST_PATH" "$MANIFEST_NAME"
-          trap 'rm -f "$MANIFEST_NAME"' EXIT
-          az aks command invoke \
+          trap 'rm -f "$MANIFEST_NAME" "$MANIFEST_PATH"' EXIT
+          result="$(az aks command invoke \
             --resource-group "$AKS_RESOURCE_GROUP" \
             --name "$AKS_CLUSTER_NAME" \
             --command "kubectl apply -f $MANIFEST_NAME" \
-            --file "$MANIFEST_NAME"
+            --file "$MANIFEST_NAME" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Remote manifest apply failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
 
-      - name: Verify rollout and service
+      - name: Verify application rollout
+        id: verify_rollout
+        shell: bash
         run: |
-          az aks command invoke \
+          set -euo pipefail
+          result="$(az aks command invoke \
             --resource-group "$AKS_RESOURCE_GROUP" \
             --name "$AKS_CLUSTER_NAME" \
-            --command "kubectl rollout status deployment/sample-app -n app --timeout=300s && kubectl get service sample-app -n app"
+            --command "kubectl rollout status deployment/sample-app -n app --timeout=120s" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Remote rollout verification failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
+
+      - name: Wait for internal load balancer IP
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            result="$(az aks command invoke \
+              --resource-group "$AKS_RESOURCE_GROUP" \
+              --name "$AKS_CLUSTER_NAME" \
+              --command "kubectl get service sample-app -n app -o jsonpath='{.status.loadBalancer.ingress[0].ip}'" \
+              --output json)"
+            exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+            if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+              echo "::error::AKS command returned no valid exit code while checking the load balancer IP."
+              printf '%s\n' "$result" | jq -r '.logs // empty'
+              exit 1
+            fi
+            if [[ "$exit_code" -ne 0 ]]; then
+              echo "::error::Remote load balancer IP check failed with exit code $exit_code."
+              printf '%s\n' "$result" | jq -r '.logs // empty'
+              exit "$exit_code"
+            fi
+
+            observed_ip="$(printf '%s\n' "$result" | jq -r '.logs // empty' | tr -d '\r\n')"
+            if [[ "$observed_ip" == "$APP_ROUTING_PRIVATE_IP" ]]; then
+              echo "Service received the requested internal IP: $observed_ip"
+              exit 0
+            fi
+            echo "Waiting for internal IP $APP_ROUTING_PRIVATE_IP (attempt $attempt/30; current: ${observed_ip:-pending})."
+            sleep 10
+          done
+
+          echo "::error::The Service did not receive internal IP $APP_ROUTING_PRIVATE_IP."
+          result="$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl describe service sample-app -n app" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code while collecting Service diagnostics."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Remote Service diagnostics failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
+          exit 1
 
       - name: Roll back failed rollout
-        if: failure() && steps.apply.outcome == 'success'
+        if: failure() && steps.apply.outcome == 'success' && steps.verify_rollout.outcome == 'failure'
         continue-on-error: true
+        shell: bash
         run: |
-          az aks command invoke \
+          set -euo pipefail
+          result="$(az aks command invoke \
             --resource-group "$AKS_RESOURCE_GROUP" \
             --name "$AKS_CLUSTER_NAME" \
-            --command "kubectl rollout undo deployment/sample-app -n app"
+            --command "kubectl rollout undo deployment/sample-app -n app" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Remote rollback failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
 
       - name: Add deployment summary
         if: success()
@@ -177,5 +293,5 @@ jobs:
             echo "- Cluster: \`$AKS_CLUSTER_NAME\`"
             echo "- Namespace: \`app\`"
             echo "- Image: \`${{ steps.image.outputs.reference }}\`"
-            echo "- Service type: \`ClusterIP\` (internal to the cluster)"
+            echo "- Endpoint: \`https://$APP_HOSTNAME\` (VNet-only; self-signed certificate)"
           } >> "$GITHUB_STEP_SUMMARY"

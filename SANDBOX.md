@@ -1,13 +1,11 @@
 # SANDBOX — Azure Free-Tier Trial Environment
 
 **Goal:** run a temporary Terraform sandbox using the Free Trial credit
-(**USD 200 for 30 days**) and destroy it three hours after deployment. The
-Terraform budget is an alert, not a spending cap. Keep the Azure Free Trial
-spending limit enabled and verify it in the Portal before applying. This
-environment uses Azure's **Malaysia West** region in Kuala Lumpur
+(**USD 200 for 30 days**) in Azure's **Malaysia West** region in Kuala Lumpur
 (`malaysiawest`, in the Southeast Asia geography), `envs/sandbox.tfvars`, and
 the reserved address ranges from docs/02 §2: hub `172.22.0.0/16`, spoke
-`172.23.0.0/16`, pods `172.24.0.0/16`.
+`172.23.0.0/16`, pods `172.24.0.0/16`. The current AKS-only run has no
+automated teardown; manually destroy it after the demo.
 
 ---
 
@@ -39,26 +37,20 @@ az account set --subscription <your-subscription-id>
 |---|---|---|
 | AKS (2 × Standard_D2s_v5) | About **$0.216/hour** for VM compute; load balancer, logs, and egress are additional | Fixed two-node demo cluster; Free control-plane tier |
 | ACR Standard | Billed while retained | Stores the sample image |
-| Container Apps (scale-to-zero, one replica max) | Consumption-based | Public app endpoint with platform-managed TLS |
 | Log Analytics / App Insights | Ingestion and retention may incur charges | Monitoring |
-| API Management Consumption | Per-call billing | No minimum instance |
 | Terraform state storage | Small, persistent storage charge | Kept for subsequent runs |
 
 These are estimates, not a guarantee or a complete quote; Azure pricing lookup
-did not return regional SKU prices during setup. The $150 monthly budget in
-Terraform sends 80%/100% notifications and **does not stop deployment or
-charges**. The workflow schedules Terraform destroy three hours after the
-deployment job completes; an independent five-minute scheduled workflow also
-checks the expiry stored in Terraform state and destroys an expired sandbox.
-The Free Trial spending limit is the only billing-level cap; verify that it is
-active before applying.
+did not return regional SKU prices during setup. The optional $150 monthly
+budget sends 80%/100% notifications and **does not stop deployment or
+charges**; it is not currently provisioned. The Free Trial spending limit is
+the only billing-level cap; verify that it is active before applying. The
+current AKS-only run records a three-hour expiry, but no automated cleanup is
+configured, so manually destroy the sandbox after the demo.
 
-The GitHub repository variables are configured, but this private repository's
-current GitHub plan does not support required Environment reviewers or main
-branch protection. Do not publish or run the privileged deployment/cleanup
-workflows until those protections are available. The expiry timestamp alone
-does not delete Azure resources. For local Terraform applies, manually run the
-destroy plan before the reported expiry.
+The prior bootstrap and sandbox resources were destroyed. The AKS sandbox is
+deployed, but its three-hour expiry does not delete resources; no scheduled
+cleanup is configured, so manually run the destroy plan after the demo.
 
 > dev/uat run the same cost discipline on a schedule: P4 stops their AKS/VMSS
 > every Friday 20:00 SGT and starts it Monday 08:00 SGT — full audit and
@@ -77,15 +69,29 @@ VM price is an estimate, not a quote for the entire sandbox.
 
 The [AKS sandbox CI/CD workflow](.github/workflows/aks-cicd.yml) runs tests and
 Trivy image scans on pull requests, then builds, pushes, and deploys a
-digest-pinned image on `main` using GitHub OIDC. It uses `az aks command invoke`
-to reach the private API without adding a billed runner; Microsoft documents
-this command-invoke path as unsuitable for production automation. For a
-long-lived deployment pipeline, move the runner into the VNet. The app is
-published as a `ClusterIP` service only; public ingress is not configured.
-The workflow uses the existing `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and
-`AZURE_SUBSCRIPTION_ID` repository variables and the `sandbox` GitHub
-Environment. Terraform grants its OIDC principal `AcrPush`; AKS nodes use
-their managed identity to pull the image.
+digest-pinned image on `main` or by manual dispatch, using GitHub OIDC. The
+`sandbox` GitHub Environment restricts deployments to `main` and the temporary
+`copilot/aks-sandbox-private-https` branch. The dedicated OIDC identity has
+Reader and AcrPush on the ACR, Contributor scoped to this AKS cluster for
+command invocation, and Azure Kubernetes Service RBAC Writer scoped only to the
+`app` namespace. It has no access to the rest of the sandbox resource groups
+or Terraform state. The restricted `app` namespace is provisioned by the
+interactive operator and is intentionally not managed by the deployment
+identity. The workflow expects the `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+`AZURE_SUBSCRIPTION_ID`, and `ACR_NAME` repository variables. It uses
+`az aks command invoke` to reach the private API without adding a billed
+runner; Microsoft documents this path as unsuitable for production automation.
+For a long-lived deployment pipeline, move the runner into the VNet. AKS nodes
+use their managed identity to pull images from ACR.
+
+The sample app uses a private Azure Load Balancer at `172.23.15.250` and serves
+HTTPS directly from Gunicorn on port 8443. Its private DNS name is
+`sample-app.nw-sandbox.internal`, resolvable only from the linked VNet. The
+deployment generates a self-signed TLS certificate and stores it in a
+Kubernetes Secret; the connection is encrypted, but browsers will show a trust
+warning. No public IP, public DNS record, or public ingress is created. The
+Gateway API add-on is disabled because its control-plane replicas exceed the
+sandbox's available CPU quota.
 
 ## 3. Optional resources (OFF by default)
 
@@ -97,10 +103,12 @@ their managed identity to pull the image.
 | Public DNS zone | ~$0.90/mo | **~$0.0013/hr** |
 | VMSS (2× D2s_v5) | ~$50/mo | **~$0.19/hr** |
 
-The sandbox defaults leave Application Gateway, DNS, Firewall, VPN, and VMSS
-disabled. AKS and Container Apps are enabled for this demo. Container Apps is
-externally reachable through its Azure-managed HTTPS hostname; the workflow
-verifies the certificate normally without disabling TLS validation.
+The current AKS-only sandbox leaves Container Apps, App Service, VMSS, API
+Management, Application Gateway, public DNS, Firewall, and VPN disabled. The
+sample app remains private to the VNet; clients outside the VNet need private
+network connectivity before the hostname can resolve or the endpoint can be
+reached. The private DNS zone and internal load balancer add a small ongoing
+cost.
 
 Rule of thumb: keep each demo under 4 hours ≈ **< $5 per piece**. $200 credit
 covers the always-on slice plus ~15 short demos of everything.
@@ -128,10 +136,11 @@ terraform init -migrate-state `
   -backend-config="use_azuread_auth=true"
 ```
 
-Copy the bootstrap outputs into GitHub repository **Variables**:
+For a full bootstrap-managed GitHub Actions setup, copy the bootstrap outputs
+into GitHub repository **Variables**:
 `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`,
-`TF_STATE_RESOURCE_GROUP`, and `TF_STATE_STORAGE_ACCOUNT` (already configured
-for this repository). For a private repository, GitHub Pro or a supporting
+`TF_STATE_RESOURCE_GROUP`, and `TF_STATE_STORAGE_ACCOUNT`. For a private
+repository, GitHub Pro or a supporting
 organization plan is required to restrict deployments to `main` and add a
 required reviewer to `sandbox`. Configure `sandbox-plan`, `sandbox`, and
 `sandbox-destroy` only after those protections are available; do not substitute
@@ -142,28 +151,23 @@ sandbox spoke group, and Storage Blob Data Contributor on the state account.
 It has no subscription-wide deployment role. The budget and custom policy
 definitions are provisioned by the interactive bootstrap principal.
 
-The sandbox uses Container Apps for the sample app. App Service B1 could not be
-allocated in Malaysia West, so App Service is disabled for this deployment.
-With an empty `container_image`, Terraform deploys the public Container Apps
-quickstart image on port 80. The workflow builds the repository's sample app,
-pushes it to ACR, and switches the Container App to port 8080 with `/healthz`
-probes; it then enables the Consumption APIM API against that app. ACR Tasks
-are not available in Malaysia West, so the image build runs on the GitHub
-hosted runner and pushes directly to ACR.
+This sandbox run provisions AKS and its shared landing-zone dependencies only.
+The sample app is deployed separately using the AKS CI/CD workflow. ACR Tasks
+are not available in Malaysia West, so image builds run on a GitHub hosted
+runner and push directly to ACR.
 
-Run **Actions → Sandbox infrastructure and app → Run workflow** on `main`.
-The default is plan-only. To deploy, start a run with `confirm_changes=true`,
-review its plan, then approve the `sandbox` environment gate. The workflow
-applies that saved plan, builds/pushes the sample app, and verifies `/healthz`.
-Terraform state is stored remotely with Azure AD/OIDC auth.
+The prior sandbox and bootstrap resources were destroyed before this run. The
+remote state account, sandbox resource groups, and three required subscription
+policy definitions have been recreated, and the AKS-only sandbox is now
+deployed. The dedicated GitHub OIDC identity for sample-app deployment is
+restored, but the budget alert and scheduled cleanup are not configured. Check
+`terraform output -raw sandbox_expires_at` and manually run `terraform destroy`
+before that time.
 
-The bootstrap and sandbox infrastructure have been applied and stored in the
-remote backend. The live Container Apps endpoint currently serves the public
-quickstart image; `terraform output -raw public_url` returns its URL. GitHub
-Actions has the repository variables but still requires protected Environments
-and published workflows before CI/CD and scheduled cleanup can run. Until then, check
-`terraform output -raw sandbox_expires_at` and run the Terraform destroy
-workflow or `terraform destroy` before that time.
+Use Terraform locally with the remote backend. Run
+`terraform plan -var-file=envs/sandbox.tfvars`, review the complete plan, and
+only then apply. The plan includes AKS and its shared landing-zone dependencies,
+not just the cluster resource.
 
 ## 5. Demo toggles (enable → show → turn OFF again)
 
@@ -189,26 +193,22 @@ omitted (no blackhole) — egress goes direct, NSGs still enforce.
 3. Enable firewall flag → apply → walk the policy rule collections (10 min)
 4. **Turn the flag back off and apply** — emphasize: cost is controlled by code
 
-## 6. Budget alert (Terraform)
+## 6. Budget alert
 
-Terraform creates a subscription-wide **$150 monthly notification budget**
-with 80% and 100% actual-spend alerts. It is not an enforcement mechanism.
-Before deployment, verify **Cost Management + Billing → Free services / Your
+The bootstrap Terraform can create a subscription-wide **$150 monthly
+notification budget** with 80% and 100% actual-spend alerts. It is not an
+enforcement mechanism and is not currently provisioned. Before deployment,
+verify **Cost Management + Billing → Free services / Your
 subscription → Spending limit** shows that the Free Trial spending limit is
 active. If the spending limit is off, stop: the $200 credit alone does not
 guarantee that no card charges will occur.
 
 ## 7. Teardown
 
-The GitHub workflow destroys the sandbox workload three hours after the
-deployment job finishes. An independent scheduled cleanup workflow checks the
-Terraform expiry every five minutes and destroys the workload if the original
-run was cancelled. This is still best-effort automation; keep the Azure Free
-Trial spending limit enabled. The bootstrap-managed resource groups, policy
-definitions, budget, identity, and remote state remain; they are needed for
-future runs and the groups themselves have no hourly resource charge. To
-destroy the workload sooner, run the same workflow with
-`operation=destroy` and `confirm_changes=true`.
+No automated cleanup is configured for the current AKS-only run. Keep the
+Azure Free Trial spending limit enabled and manually run `terraform destroy`
+when the demo is complete. The sandbox resource groups and remote state are
+outside the root Terraform state and remain for future runs.
 
 ```powershell
 cd infra\terraform\root
@@ -220,10 +220,8 @@ terraform init -backend-config="resource_group_name=<state-rg>" `
 terraform destroy -var-file=envs\sandbox.tfvars
 ```
 
-The OIDC identity and remote state account are intentionally retained by
-teardown so the workflow remains reusable; they have ongoing role assignments
-and a small storage cost. Remove them with the bootstrap Terraform only after
-the sandbox state is no longer needed.
+The OIDC identity and remote state account can be removed with the bootstrap
+Terraform after the sandbox state is no longer needed.
 
 ## 8. Proof points to capture for management (docs/07)
 
