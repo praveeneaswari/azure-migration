@@ -7,7 +7,8 @@
 FROM python:3.12-alpine3.23@sha256:9a7b46da82fe49a9118e0aa7e35ac3b831aa53ad4f4ebf3e16654732bc958a62 AS base
 
 # Non-root from the start (Kyverno also enforces runAsNonRoot)
-RUN addgroup -S -g 10001 app \
+RUN apk upgrade --no-cache \
+    && addgroup -S -g 10001 app \
     && adduser -S -D -H -u 10001 -G app -s /sbin/nologin app
 
 WORKDIR /app
