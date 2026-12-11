@@ -193,14 +193,15 @@ jobs:
             exit "$exit_code"
           fi
 
-      - name: Verify rollout and service
+      - name: Verify application rollout
+        id: verify_rollout
         shell: bash
         run: |
           set -euo pipefail
           result="$(az aks command invoke \
             --resource-group "$AKS_RESOURCE_GROUP" \
             --name "$AKS_CLUSTER_NAME" \
-            --command "kubectl rollout status deployment/sample-app -n app --timeout=300s && kubectl wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}=$APP_ROUTING_PRIVATE_IP' service/sample-app -n app --timeout=300s && kubectl get service sample-app -n app -o wide" \
+            --command "kubectl rollout status deployment/sample-app -n app --timeout=120s" \
             --output json)"
           printf '%s\n' "$result" | jq -r '.logs // empty'
           exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
@@ -213,8 +214,57 @@ jobs:
             exit "$exit_code"
           fi
 
+      - name: Wait for internal load balancer IP
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            result="$(az aks command invoke \
+              --resource-group "$AKS_RESOURCE_GROUP" \
+              --name "$AKS_CLUSTER_NAME" \
+              --command "kubectl get service sample-app -n app -o jsonpath='{.status.loadBalancer.ingress[0].ip}'" \
+              --output json)"
+            exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+            if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+              echo "::error::AKS command returned no valid exit code while checking the load balancer IP."
+              printf '%s\n' "$result" | jq -r '.logs // empty'
+              exit 1
+            fi
+            if [[ "$exit_code" -ne 0 ]]; then
+              echo "::error::Remote load balancer IP check failed with exit code $exit_code."
+              printf '%s\n' "$result" | jq -r '.logs // empty'
+              exit "$exit_code"
+            fi
+
+            observed_ip="$(printf '%s\n' "$result" | jq -r '.logs // empty' | tr -d '\r\n')"
+            if [[ "$observed_ip" == "$APP_ROUTING_PRIVATE_IP" ]]; then
+              echo "Service received the requested internal IP: $observed_ip"
+              exit 0
+            fi
+            echo "Waiting for internal IP $APP_ROUTING_PRIVATE_IP (attempt $attempt/30; current: ${observed_ip:-pending})."
+            sleep 10
+          done
+
+          echo "::error::The Service did not receive internal IP $APP_ROUTING_PRIVATE_IP."
+          result="$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl describe service sample-app -n app" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code while collecting Service diagnostics."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Remote Service diagnostics failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
+          exit 1
+
       - name: Roll back failed rollout
-        if: failure() && steps.apply.outcome == 'success'
+        if: failure() && steps.apply.outcome == 'success' && steps.verify_rollout.outcome == 'failure'
         continue-on-error: true
         shell: bash
         run: |
