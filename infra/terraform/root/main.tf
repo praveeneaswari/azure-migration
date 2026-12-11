@@ -168,6 +168,16 @@ resource "azurerm_role_assignment" "github_actions_aks_command" {
   skip_service_principal_aad_check = true
 }
 
+resource "azurerm_role_assignment" "github_actions_app_writer" {
+  count = var.environment == "sandbox" && var.compute_options.aks && var.github_actions_principal_id != "" ? 1 : 0
+
+  scope                            = "${module.aks[0].cluster_id}/namespaces/app"
+  role_definition_name             = "Azure Kubernetes Service RBAC Writer"
+  principal_id                     = var.github_actions_principal_id
+  principal_type                   = "ServicePrincipal"
+  skip_service_principal_aad_check = true
+}
+
 # --- 4. Network (hub + spoke VNets, NSGs, UDRs, WAF) ----------------------
 
 module "network" {

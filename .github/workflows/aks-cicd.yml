@@ -176,27 +176,64 @@ jobs:
           set -euo pipefail
           cp "$MANIFEST_PATH" "$MANIFEST_NAME"
           trap 'rm -f "$MANIFEST_NAME" "$MANIFEST_PATH"' EXIT
-          az aks command invoke \
+          result="$(az aks command invoke \
             --resource-group "$AKS_RESOURCE_GROUP" \
             --name "$AKS_CLUSTER_NAME" \
             --command "kubectl apply -f $MANIFEST_NAME" \
-            --file "$MANIFEST_NAME"
+            --file "$MANIFEST_NAME" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Remote manifest apply failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
 
       - name: Verify rollout and service
+        shell: bash
         run: |
-          az aks command invoke \
+          set -euo pipefail
+          result="$(az aks command invoke \
             --resource-group "$AKS_RESOURCE_GROUP" \
             --name "$AKS_CLUSTER_NAME" \
-            --command "kubectl rollout status deployment/sample-app -n app --timeout=300s && kubectl get service sample-app -n app -o wide"
+            --command "kubectl rollout status deployment/sample-app -n app --timeout=300s && kubectl get service sample-app -n app -o wide" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Remote rollout verification failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
 
       - name: Roll back failed rollout
         if: failure() && steps.apply.outcome == 'success'
         continue-on-error: true
+        shell: bash
         run: |
-          az aks command invoke \
+          set -euo pipefail
+          result="$(az aks command invoke \
             --resource-group "$AKS_RESOURCE_GROUP" \
             --name "$AKS_CLUSTER_NAME" \
-            --command "kubectl rollout undo deployment/sample-app -n app"
+            --command "kubectl rollout undo deployment/sample-app -n app" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Remote rollback failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
 
       - name: Add deployment summary
         if: success()

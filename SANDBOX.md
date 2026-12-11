@@ -72,9 +72,12 @@ Trivy image scans on pull requests, then builds, pushes, and deploys a
 digest-pinned image on `main` or by manual dispatch, using GitHub OIDC. The
 `sandbox` GitHub Environment restricts deployments to `main` and the temporary
 `copilot/aks-sandbox-private-https` branch. The dedicated OIDC identity has
-Reader and AcrPush on the ACR, and Contributor scoped to this AKS cluster; it
-does not have access to the rest of the sandbox resource groups or Terraform
-state. The workflow expects the `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+Reader and AcrPush on the ACR, Contributor scoped to this AKS cluster for
+command invocation, and Azure Kubernetes Service RBAC Writer scoped only to the
+`app` namespace. It has no access to the rest of the sandbox resource groups
+or Terraform state. The restricted `app` namespace is provisioned by the
+interactive operator and is intentionally not managed by the deployment
+identity. The workflow expects the `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
 `AZURE_SUBSCRIPTION_ID`, and `ACR_NAME` repository variables. It uses
 `az aks command invoke` to reach the private API without adding a billed
 runner; Microsoft documents this path as unsuitable for production automation.
