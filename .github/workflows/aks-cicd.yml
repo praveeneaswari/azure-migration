@@ -111,10 +111,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          digest="$(az acr manifest show \
+          digest="$(az acr repository show \
             --name "$ACR_NAME" \
-            --repository sample-app \
-            --tag "$GITHUB_SHA" \
+            --image "sample-app:$GITHUB_SHA" \
             --query digest -o tsv)"
           if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
             echo "::error::ACR returned an invalid image digest."
