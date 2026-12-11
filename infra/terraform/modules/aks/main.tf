@@ -222,6 +222,13 @@ resource "azurerm_role_assignment" "acr_pull" {
   principal_id         = azurerm_kubernetes_cluster.main.kubelet_identity[0].object_id
 }
 
+resource "azurerm_role_assignment" "node_subnet_network_contributor" {
+  scope                            = var.node_subnet_id
+  role_definition_name             = "Network Contributor"
+  principal_id                     = azurerm_kubernetes_cluster.main.identity[0].principal_id
+  skip_service_principal_aad_check = true
+}
+
 resource "azurerm_role_assignment" "kv_secrets_user" {
   scope                = var.key_vault_id
   role_definition_name = "Key Vault Secrets User"

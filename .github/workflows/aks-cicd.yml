@@ -200,7 +200,7 @@ jobs:
           result="$(az aks command invoke \
             --resource-group "$AKS_RESOURCE_GROUP" \
             --name "$AKS_CLUSTER_NAME" \
-            --command "kubectl rollout status deployment/sample-app -n app --timeout=300s && kubectl get service sample-app -n app -o wide" \
+            --command "kubectl rollout status deployment/sample-app -n app --timeout=300s && kubectl wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}=$APP_ROUTING_PRIVATE_IP' service/sample-app -n app --timeout=300s && kubectl get service sample-app -n app -o wide" \
             --output json)"
           printf '%s\n' "$result" | jq -r '.logs // empty'
           exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
