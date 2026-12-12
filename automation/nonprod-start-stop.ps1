@@ -76,6 +76,16 @@ function Invoke-Az {
   return @($out)
 }
 
+# Run an az *action* (stop/start/deallocate) and report success by exit code.
+# az aks stop prints nothing on success, so judging by output (as the plain
+# Invoke-Az callers do) recorded a successful stop as "(nothing to do)".
+function Invoke-AzAction {
+  param([string[]] $CliArgs)
+  $before = $script:AzFailures.Count
+  Invoke-Az -CliArgs $CliArgs -FailHard | Out-Null
+  return ($script:AzFailures.Count -eq $before)
+}
+
 $target = if ($Action -eq 'Stop') { 'deallocate' } else { 'start' }
 $done   = @()
 $notes  = @()
@@ -96,8 +106,21 @@ foreach ($envName in $Environments) {
     # --- AKS clusters: az aks stop / az aks start (state kept 12 months) ----
     foreach ($cluster in (Invoke-Az @('aks', 'list', '-g', $rg, '--query', '[].name', '-o', 'tsv'))) {
       if (-not $cluster) { continue }
+      # az aks stop/start is NOT idempotent: it fails with OperationNotAllowed
+      # when the cluster is already in the target state, which would turn a
+      # re-run (or the cron after a manual action) red for no reason.
+      $state = ((@(Invoke-Az @('aks', 'show', '-g', $rg, '-n', $cluster,
+                               '--query', 'powerState.code', '-o', 'tsv'))) -join '').Trim()
+      if ($Action -eq 'Stop' -and $state -eq 'Stopped') {
+        $done += "aks/$cluster -> already stopped"
+        continue
+      }
+      if ($Action -eq 'Start' -and $state -eq 'Running') {
+        $done += "aks/$cluster -> already running"
+        continue
+      }
       if ($PSCmdlet.ShouldProcess($cluster, "az aks $($Action.ToLower())")) {
-        if (Invoke-Az @('aks', $Action.ToLower(), '-g', $rg, '-n', $cluster) -FailHard) {
+        if (Invoke-AzAction @('aks', $Action.ToLower(), '-g', $rg, '-n', $cluster)) {
           $done += "aks/$cluster -> $($Action.ToLower())ed"
         }
       }
@@ -107,7 +130,7 @@ foreach ($envName in $Environments) {
     foreach ($ss in (Invoke-Az @('vmss', 'list', '-g', $rg, '--query', '[].name', '-o', 'tsv'))) {
       if (-not $ss) { continue }
       if ($PSCmdlet.ShouldProcess($ss, "az vmss $target")) {
-        if (Invoke-Az @('vmss', $target, '-g', $rg, '-n', $ss) -FailHard) {
+        if (Invoke-AzAction @('vmss', $target, '-g', $rg, '-n', $ss)) {
           $done += "vmss/$ss -> $target"
         }
       }
@@ -117,7 +140,7 @@ foreach ($envName in $Environments) {
     foreach ($vm in (Invoke-Az @('vm', 'list', '-g', $rg, '--query', '[].name', '-o', 'tsv'))) {
       if (-not $vm) { continue }
       if ($PSCmdlet.ShouldProcess($vm, "az vm $target")) {
-        if (Invoke-Az @('vm', $target, '-g', $rg, '-n', $vm) -FailHard) {
+        if (Invoke-AzAction @('vm', $target, '-g', $rg, '-n', $vm)) {
           $done += "vm/$vm -> $target"
         }
       }
