@@ -43,6 +43,18 @@ variable "appservice_enabled" {
   default     = true
 }
 
+variable "aks_public_lb_enabled" {
+  description = "Allow public Internet traffic to AKS ingress LoadBalancer NodePorts (used when exposing AKS directly without App Gateway)."
+  type        = bool
+  default     = false
+}
+
+variable "aks_public_lb_nodeports" {
+  description = "Pinned HTTP and HTTPS NodePorts exposed on AKS nodes for the public ingress LoadBalancer."
+  type        = list(string)
+  default     = ["30080", "30443"]
+}
+
 # --- VNets ----------------------------------------------------------------
 
 resource "azurerm_virtual_network" "hub" {
@@ -283,6 +295,20 @@ resource "azurerm_network_security_group" "aks_nodes" {
     destination_port_ranges    = ["80", "443"]
     source_address_prefix      = var.subnets.spoke_appgw
     destination_address_prefix = "*"
+  }
+  dynamic "security_rule" {
+    for_each = var.aks_public_lb_enabled ? [1] : []
+    content {
+      name                       = "allow-internet-ingress-lb-in"
+      priority                   = 105
+      direction                  = "Inbound"
+      access                     = "Allow"
+      protocol                   = "Tcp"
+      source_port_range          = "*"
+      destination_port_ranges    = var.aks_public_lb_nodeports
+      source_address_prefix      = "Internet"
+      destination_address_prefix = "*"
+    }
   }
   security_rule {
     name                       = "allow-lb-and-kubelet-in"

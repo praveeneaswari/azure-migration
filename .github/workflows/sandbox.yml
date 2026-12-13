@@ -128,6 +128,34 @@ jobs:
       - name: Apply reviewed infrastructure plan
         run: terraform -chdir=infra/terraform/root apply -input=false -auto-approve tfplan
 
+      - uses: azure/setup-helm@v4
+
+      - name: Inspect deployed sandbox targets
+        id: targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          aks_cluster="$(terraform -chdir=infra/terraform/root output -raw aks_cluster_name || true)"
+          spoke_rg="$(terraform -chdir=infra/terraform/root output -json resource_group_names | jq -r '.spoke // empty')"
+          aca_id="$(terraform -chdir=infra/terraform/root output -raw aca_environment_id || true)"
+          aks_host="$(terraform -chdir=infra/terraform/root output -raw aks_app_public_hostname || true)"
+          aks_dns_label="$(terraform -chdir=infra/terraform/root output -raw aks_public_dns_label || true)"
+          echo "aks_cluster=${aks_cluster}" >> "$GITHUB_OUTPUT"
+          echo "spoke_rg=${spoke_rg}" >> "$GITHUB_OUTPUT"
+          echo "aca_id=${aca_id}" >> "$GITHUB_OUTPUT"
+          echo "aks_host=${aks_host}" >> "$GITHUB_OUTPUT"
+          echo "aks_dns_label=${aks_dns_label}" >> "$GITHUB_OUTPUT"
+
+      - name: Bootstrap AKS NGINX Ingress and cert-manager
+        if: steps.targets.outputs.aks_cluster != '' && steps.targets.outputs.aks_host != ''
+        shell: bash
+        env:
+          AKS_RESOURCE_GROUP: ${{ steps.targets.outputs.spoke_rg }}
+          AKS_CLUSTER_NAME: ${{ steps.targets.outputs.aks_cluster }}
+          DNS_LABEL: ${{ steps.targets.outputs.aks_dns_label }}
+          ACME_EMAIL: ${{ vars.ACME_EMAIL }}
+        run: bash scripts/bootstrap-aks-ingress.sh
+
       - uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -149,9 +177,15 @@ jobs:
           image="sample-app:${GITHUB_SHA}"
           docker build --tag "$ACR_LOGIN_SERVER/$image" ./sample-app
           docker push "$ACR_LOGIN_SERVER/$image"
+          digest="$(az acr repository show \
+            --name "${ACR_LOGIN_SERVER%%.*}" \
+            --image "$image" \
+            --query digest -o tsv)"
           echo "SANDBOX_IMAGE=$image" >> "$GITHUB_ENV"
+          echo "SANDBOX_IMAGE_DIGEST=$ACR_LOGIN_SERVER/sample-app@$digest" >> "$GITHUB_ENV"
 
-      - name: Plan and apply application image
+      - name: Plan and apply Container Apps image
+        if: steps.targets.outputs.aca_id != ''
         run: |
           terraform -chdir=infra/terraform/root plan -input=false \
             -var-file=envs/sandbox.tfvars \
@@ -163,14 +197,52 @@ jobs:
           terraform -chdir=infra/terraform/root show -no-color image-plan
           terraform -chdir=infra/terraform/root apply -input=false -auto-approve image-plan
 
+      - name: Deploy sample application to AKS
+        if: steps.targets.outputs.aks_cluster != '' && steps.targets.outputs.aks_host != ''
+        shell: bash
+        env:
+          AKS_RESOURCE_GROUP: ${{ steps.targets.outputs.spoke_rg }}
+          AKS_CLUSTER_NAME: ${{ steps.targets.outputs.aks_cluster }}
+          APP_HOSTNAME: ${{ steps.targets.outputs.aks_host }}
+        run: |
+          set -euo pipefail
+          manifest="aks-sandbox-${GITHUB_RUN_ID}.yaml"
+          sed \
+            -e "s|IMAGE_PLACEHOLDER|${SANDBOX_IMAGE_DIGEST}|g" \
+            -e "s|TAG_PLACEHOLDER|${GITHUB_SHA}|g" \
+            -e "s|APP_HOSTNAME_PLACEHOLDER|${APP_HOSTNAME}|g" \
+            sample-app/k8s/sandbox.yaml > "$manifest"
+          trap 'rm -f "$manifest"' EXIT
+          result="$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl apply -f $manifest && kubectl rollout status deployment/sample-app -n app --timeout=120s" \
+            --file "$manifest" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]] || [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::AKS deployment failed (exitCode=${exit_code:-missing})."
+            exit "${exit_code:-1}"
+          fi
+
       - name: Verify public application health
         shell: bash
         run: |
+          set -euo pipefail
           url="$(terraform -chdir=infra/terraform/root output -raw public_url)"
           echo "Public sandbox endpoint: $url"
-          curl --fail --retry 20 --retry-connrefused \
-            --retry-delay 15 --max-time 10 "$url/healthz"
-          echo "SANDBOX_URL=$url" >> "$GITHUB_ENV"
+          for attempt in $(seq 1 24); do
+            if body="$(curl --fail --silent --show-error --max-time 10 "$url/healthz")"; then
+              echo "Public HTTPS check succeeded: $body"
+              echo "SANDBOX_URL=$url" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "Waiting for public HTTPS and TLS certificate readiness at $url/healthz (attempt $attempt/24)..."
+            sleep 10
+          done
+          echo "::error::Public HTTPS health check failed at $url/healthz"
+          exit 1
 
       - name: Start the three-hour expiry window
         run: |

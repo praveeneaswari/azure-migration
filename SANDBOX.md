@@ -84,14 +84,7 @@ runner; Microsoft documents this path as unsuitable for production automation.
 For a long-lived deployment pipeline, move the runner into the VNet. AKS nodes
 use their managed identity to pull images from ACR.
 
-The sample app uses a private Azure Load Balancer at `172.23.15.250` and serves
-HTTPS directly from Gunicorn on port 8443. Its private DNS name is
-`sample-app.nw-sandbox.internal`, resolvable only from the linked VNet. The
-deployment generates a self-signed TLS certificate and stores it in a
-Kubernetes Secret; the connection is encrypted, but browsers will show a trust
-warning. No public IP, public DNS record, or public ingress is created. The
-Gateway API add-on is disabled because its control-plane replicas exceed the
-sandbox's available CPU quota.
+The sample app is exposed publicly via an AKS NGINX Ingress Controller (`LoadBalancer` service with Azure public DNS label `nw-staging-app`, pinned NodePorts `30080`/`30443`) at `https://nw-staging-app.malaysiawest.cloudapp.azure.com`. TLS is terminated at NGINX Ingress using a publicly trusted Let's Encrypt certificate issued automatically by `cert-manager` (`ClusterIssuer` `letsencrypt-prod` via HTTP-01), with no self-signed certificates and no private IP (`172.23.15.250`). To switch to a custom domain in Azure DNS later, set `deploy_dns = true`, `dns_zone_name = "<your-domain>"`, and `aks_ingress_public_ip = "<lb-ip>"` in `infra/terraform/root/envs/sandbox.tfvars`, delegate the registrar NS records to `terraform output dns_name_servers`, and set `APP_HOSTNAME` to `staging.<your-domain>`. Run `scripts/bootstrap-aks-ingress.sh` (or the `sandbox.yml` workflow) as cluster-admin once after `terraform apply` to install `ingress-nginx`, `cert-manager`, and the `letsencrypt-prod` `ClusterIssuer`. The Gateway API add-on remains disabled because its control-plane replicas exceed the sandbox's available CPU quota.
 
 ## 3. Optional resources (OFF by default)
 
@@ -104,11 +97,10 @@ sandbox's available CPU quota.
 | VMSS (2× D2s_v5) | ~$50/mo | **~$0.19/hr** |
 
 The current AKS-only sandbox leaves Container Apps, App Service, VMSS, API
-Management, Application Gateway, public DNS, Firewall, and VPN disabled. The
-sample app remains private to the VNet; clients outside the VNet need private
-network connectivity before the hostname can resolve or the endpoint can be
-reached. The private DNS zone and internal load balancer add a small ongoing
-cost.
+Management, Application Gateway, custom public DNS, Firewall, and VPN disabled.
+The sample app is exposed publicly over HTTPS via NGINX Ingress + `cert-manager`
+(Let's Encrypt) using the Azure public DNS label
+`nw-staging-app.malaysiawest.cloudapp.azure.com`.
 
 Rule of thumb: keep each demo under 4 hours ≈ **< $5 per piece**. $200 credit
 covers the always-on slice plus ~15 short demos of everything.

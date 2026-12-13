@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# Bootstraps NGINX Ingress Controller and cert-manager (Let's Encrypt) on the
+# private AKS cluster via `az aks command invoke`.
+set -euo pipefail
+
+AKS_RESOURCE_GROUP="${AKS_RESOURCE_GROUP:-rg-nw-sandbox-spoke}"
+AKS_CLUSTER_NAME="${AKS_CLUSTER_NAME:-aks-nw-sandbox}"
+DNS_LABEL="${DNS_LABEL:-nw-staging-app}"
+HTTP_NODEPORT="${HTTP_NODEPORT:-30080}"
+HTTPS_NODEPORT="${HTTPS_NODEPORT:-30443}"
+ACME_EMAIL="${ACME_EMAIL:-}"
+INGRESS_NGINX_CHART_VERSION="${INGRESS_NGINX_CHART_VERSION:-4.15.1}"
+CERT_MANAGER_CHART_VERSION="${CERT_MANAGER_CHART_VERSION:-^1.21.0}"
+
+invoke_aks() {
+  local cmd="$1"
+  local file_arg="${2:-}"
+  local result exit_code
+
+  if [[ -n "$file_arg" ]]; then
+    local base_name
+    base_name="$(basename "$file_arg")"
+    cp "$file_arg" "./$base_name"
+    result="$(az aks command invoke \
+      --resource-group "$AKS_RESOURCE_GROUP" \
+      --name "$AKS_CLUSTER_NAME" \
+      --command "$cmd" \
+      --file "$base_name" \
+      --output json)"
+    rm -f "./$base_name"
+  else
+    result="$(az aks command invoke \
+      --resource-group "$AKS_RESOURCE_GROUP" \
+      --name "$AKS_CLUSTER_NAME" \
+      --command "$cmd" \
+      --output json)"
+  fi
+
+  printf '%s\n' "$result" | jq -r '.logs // empty'
+  exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+  if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+    echo "::error::AKS command returned no valid exit code." >&2
+    exit 1
+  fi
+  if [[ "$exit_code" -ne 0 ]]; then
+    echo "::error::AKS command failed with exit code $exit_code: $cmd" >&2
+    exit "$exit_code"
+  fi
+}
+
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+
+helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx >/dev/null
+helm repo add jetstack https://charts.jetstack.io >/dev/null
+helm repo update >/dev/null
+
+cat > "$workdir/namespaces.yaml" <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: app
+  labels:
+    app.kubernetes.io/part-of: sample-app
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ingress-nginx
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cert-manager
+EOF
+
+helm_ingress_args=(
+  --namespace ingress-nginx
+  --version "$INGRESS_NGINX_CHART_VERSION"
+  --set controller.replicaCount=1
+  --set controller.admissionWebhooks.enabled=false
+  --set controller.service.type=LoadBalancer
+  --set controller.service.externalTrafficPolicy=Cluster
+  --set "controller.service.nodePorts.http=$HTTP_NODEPORT"
+  --set "controller.service.nodePorts.https=$HTTPS_NODEPORT"
+)
+if [[ -n "$DNS_LABEL" ]]; then
+  helm_ingress_args+=(
+    --set-string "controller.service.annotations.service\.beta\.kubernetes\.io/azure-dns-label-name=$DNS_LABEL"
+  )
+fi
+
+helm template ingress-nginx ingress-nginx/ingress-nginx "${helm_ingress_args[@]}" > "$workdir/ingress-nginx.yaml"
+
+helm template cert-manager jetstack/cert-manager \
+  --namespace cert-manager \
+  --version "$CERT_MANAGER_CHART_VERSION" \
+  --set crds.enabled=true \
+  --set startupapicheck.enabled=false > "$workdir/cert-manager-all.yaml"
+
+# Split CRDs from workload manifests so CRDs can use server-side apply (they
+# exceed client-side apply's 262KB last-applied-configuration annotation limit).
+python3 - "$workdir/cert-manager-all.yaml" "$workdir/cert-manager-crds.yaml" "$workdir/cert-manager.yaml" <<'PY'
+import sys
+
+src, crds_out, core_out = sys.argv[1:4]
+with open(src, "r", encoding="utf-8") as f:
+    docs = f.read().split("\n---")
+
+crds, core = [], []
+for doc in docs:
+    if not doc.strip():
+        continue
+    if "\nkind: CustomResourceDefinition" in doc or doc.lstrip().startswith("kind: CustomResourceDefinition"):
+        crds.append(doc)
+    else:
+        core.append(doc)
+
+with open(crds_out, "w", encoding="utf-8") as f:
+    f.write("\n---\n".join(crds) + "\n")
+with open(core_out, "w", encoding="utf-8") as f:
+    f.write("\n---\n".join(core) + "\n")
+PY
+
+render_issuer() {
+  local name="$1"
+  local server="$2"
+  cat <<EOF
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: ${name}
+spec:
+  acme:
+    server: ${server}
+EOF
+  if [[ -n "$ACME_EMAIL" ]]; then
+    printf '    email: %s\n' "$ACME_EMAIL"
+  fi
+  cat <<EOF
+    privateKeySecretRef:
+      name: ${name}-key
+    solvers:
+      - http01:
+          ingress:
+            ingressClassName: nginx
+EOF
+}
+
+{
+  render_issuer "letsencrypt-staging" "https://acme-staging-v02.api.letsencrypt.org/directory"
+  printf '\n---\n'
+  render_issuer "letsencrypt-prod" "https://acme-v02.api.letsencrypt.org/directory"
+} > "$workdir/cluster-issuers.yaml"
+
+echo "Applying namespaces..."
+invoke_aks "kubectl apply -f namespaces.yaml" "$workdir/namespaces.yaml"
+
+echo "Applying ingress-nginx ($INGRESS_NGINX_CHART_VERSION)..."
+invoke_aks "kubectl apply -f ingress-nginx.yaml" "$workdir/ingress-nginx.yaml"
+
+echo "Applying cert-manager CRDs ($CERT_MANAGER_CHART_VERSION)..."
+invoke_aks "kubectl apply --server-side --force-conflicts -f cert-manager-crds.yaml" "$workdir/cert-manager-crds.yaml"
+
+echo "Applying cert-manager..."
+invoke_aks "kubectl apply -f cert-manager.yaml" "$workdir/cert-manager.yaml"
+
+echo "Waiting for ingress-nginx and cert-manager rollouts..."
+invoke_aks "kubectl rollout status deployment/ingress-nginx-controller -n ingress-nginx --timeout=180s && kubectl rollout status deployment/cert-manager -n cert-manager --timeout=180s && kubectl rollout status deployment/cert-manager-cainjector -n cert-manager --timeout=180s && kubectl rollout status deployment/cert-manager-webhook -n cert-manager --timeout=180s"
+
+echo "Applying Let's Encrypt ClusterIssuers..."
+invoke_aks "kubectl apply -f cluster-issuers.yaml" "$workdir/cluster-issuers.yaml"
+
+echo "Waiting for ingress-nginx public LoadBalancer IP..."
+for attempt in $(seq 1 30); do
+  lb_ip="$(az aks command invoke \
+    --resource-group "$AKS_RESOURCE_GROUP" \
+    --name "$AKS_CLUSTER_NAME" \
+    --command "kubectl get service ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}'" \
+    --output json | jq -r '.logs // empty' | tr -d '\r\n')"
+  if [[ "$lb_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Public ingress LoadBalancer IP: $lb_ip"
+    exit 0
+  fi
+  echo "Waiting for LoadBalancer IP (attempt $attempt/30; current: ${lb_ip:-pending})..."
+  sleep 10
+done
+
+echo "::error::Timed out waiting for ingress-nginx public LoadBalancer IP." >&2
+invoke_aks "kubectl describe service ingress-nginx-controller -n ingress-nginx"
+exit 1

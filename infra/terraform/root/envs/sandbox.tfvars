@@ -64,15 +64,17 @@ deploy_connectivity = false
 # No API gateway is needed for the AKS-only sandbox.
 deploy_apim = false
 
-# No public ingress or public hostname for this AKS-only sandbox.
+# Application Gateway and custom Azure DNS zone remain disabled; AKS uses NGINX Ingress.
 deploy_appgw = false
 deploy_dns   = false
 deploy_agic  = false
 
-# Private app endpoint; only clients on the spoke VNet can reach it.
+# Public AKS staging endpoint via NGINX Ingress + cert-manager (Let's Encrypt).
 deploy_aks_app_routing          = false
-deploy_aks_private_app_endpoint = true
-aks_app_routing_private_ip      = "172.23.15.250"
+deploy_aks_private_app_endpoint = false
+aks_app_routing_private_ip      = ""
+deploy_aks_public_ingress       = true
+aks_public_dns_label            = "nw-staging-app"
 
 firewall_sku      = "Standard"
 vpn_gw_sku        = "VpnGw1"
@@ -100,7 +102,8 @@ aks_node_count  = 2
 aks_vm_size     = "Standard_D2s_v5"
 appsvc_plan_sku = "B1"
 
-# Private DNS hostname for the AKS sample app; not publicly resolvable.
+# Public hostname uses Azure DNS label (<aks_public_dns_label>.malaysiawest.cloudapp.azure.com)
+# when deploy_dns = false; set deploy_dns = true + dns_zone_name for a custom domain.
 appgw_hostname = ""
 
 tags = {

@@ -84,6 +84,46 @@ variable "aks_app_routing_private_ip" {
   }
 }
 
+variable "deploy_aks_public_ingress" {
+  description = "Expose AKS workloads publicly via NGINX Ingress + cert-manager (Let's Encrypt) on a public LoadBalancer."
+  type        = bool
+  default     = false
+}
+
+variable "aks_public_dns_label" {
+  description = "Azure public IP DNS label (<label>.<location>.cloudapp.azure.com) used when deploy_dns is false."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.aks_public_dns_label == "" || can(regex("^[a-z][a-z0-9-]{1,61}[a-z0-9]$", var.aks_public_dns_label))
+    error_message = "aks_public_dns_label must be empty or a valid 3-63 character lowercase Azure DNS label."
+  }
+}
+
+variable "aks_public_ingress_subdomain" {
+  description = "Subdomain under dns_zone_name when deploy_dns = true and deploy_aks_public_ingress = true."
+  type        = string
+  default     = "staging"
+}
+
+variable "aks_public_lb_nodeports" {
+  description = "Pinned HTTP and HTTPS NodePorts for the public AKS ingress LoadBalancer."
+  type        = list(string)
+  default     = ["30080", "30443"]
+}
+
+variable "aks_ingress_public_ip" {
+  description = "Optional static public IP of the AKS ingress LoadBalancer to register in Azure DNS when deploy_dns = true."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.aks_ingress_public_ip == "" || can(cidrhost("${var.aks_ingress_public_ip}/32", 0))
+    error_message = "aks_ingress_public_ip must be empty or a valid IPv4 address."
+  }
+}
+
 variable "location" {
   description = "Primary Azure region (primary region for all envs; DR uses paired region)."
   type        = string

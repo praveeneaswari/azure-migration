@@ -47,6 +47,14 @@ output "aks_app_private_ip" {
   value = var.deploy_aks_private_app_endpoint ? var.aks_app_routing_private_ip : null
 }
 
+output "aks_public_dns_label" {
+  value = var.deploy_aks_public_ingress && var.aks_public_dns_label != "" ? var.aks_public_dns_label : null
+}
+
+output "aks_app_public_hostname" {
+  value = local.aks_public_hostname != "" ? local.aks_public_hostname : null
+}
+
 output "aca_environment_id" {
   value = try(module.containerapps[0].environment_id, null)
 }
@@ -83,7 +91,9 @@ output "appgw_hostname" {
 output "public_url" {
   description = "Public HTTPS endpoint, when a public frontend is enabled."
   value = var.environment == "sandbox" && var.compute_options.containerapps ? "https://${module.containerapps[0].app_fqdn}" : (
-    var.deploy_appgw ? (local.appgw_hostname != "" ? "https://${local.appgw_hostname}" : "https://${module.appgateway[0].public_ip}") : null
+    local.aks_public_hostname != "" ? "https://${local.aks_public_hostname}" : (
+      var.deploy_appgw ? (local.appgw_hostname != "" ? "https://${local.appgw_hostname}" : "https://${module.appgateway[0].public_ip}") : null
+    )
   )
 }
 

@@ -27,6 +27,11 @@ locals {
   appgw_dns_name   = local.appgw_hostname == var.dns_zone_name ? "" : trimsuffix(local.appgw_hostname, ".${var.dns_zone_name}")
   aks_app_dns_zone = "${local.name_prefix}.internal"
   aks_app_hostname = "sample-app.${local.aks_app_dns_zone}"
+  aks_public_hostname = var.deploy_aks_public_ingress ? (
+    var.deploy_dns && var.dns_zone_name != "example.com" && var.dns_zone_name != "" ?
+    "${var.aks_public_ingress_subdomain}.${var.dns_zone_name}" :
+    (var.aks_public_dns_label != "" ? "${var.aks_public_dns_label}.${var.location}.cloudapp.azure.com" : "")
+  ) : ""
 
   sandbox_resource_group_names = {
     hub        = "rg-${local.name_prefix}-hub"
@@ -212,8 +217,10 @@ module "network" {
 
   # Azure Firewall always takes the 4th address of its /26 subnet (.4);
   # null when deploy_firewall=false (sandbox) so the UDR route is omitted
-  firewall_private_ip = var.deploy_firewall ? cidrhost(var.subnets.hub_firewall, 4) : null
-  appservice_enabled  = var.compute_options.appservice
+  firewall_private_ip     = var.deploy_firewall ? cidrhost(var.subnets.hub_firewall, 4) : null
+  appservice_enabled      = var.compute_options.appservice
+  aks_public_lb_enabled   = var.compute_options.aks && var.deploy_aks_public_ingress
+  aks_public_lb_nodeports = var.aks_public_lb_nodeports
 }
 
 # --- 5. Firewall (Premium/Standard + policy) ------------------------------
@@ -475,13 +482,23 @@ module "dns" {
   tags      = local.base_tags
   zone_name = var.dns_zone_name
 
-  # A record -> gateway IP. try() yields no records when the gateway is off,
-  # so the zone still deploys and can be delegated independently (docs/02 §6).
-  records = [
-    for ip in try([module.appgateway[0].public_ip], []) : {
-      name    = local.appgw_dns_name
-      ttl     = 300 # lower before cutover so a rollback DNS flip is quick (docs/06 §4)
-      records = [ip]
-    }
-  ]
+  # A record -> gateway IP (or AKS ingress LB IP when public AKS ingress is enabled).
+  # try() yields no records when neither is set, so the zone still deploys and can be
+  # delegated independently (docs/02 §6).
+  records = concat(
+    [
+      for ip in try([module.appgateway[0].public_ip], []) : {
+        name    = local.appgw_dns_name
+        ttl     = 300 # lower before cutover so a rollback DNS flip is quick (docs/06 §4)
+        records = [ip]
+      }
+    ],
+    var.deploy_aks_public_ingress && var.aks_ingress_public_ip != "" ? [
+      {
+        name    = var.aks_public_ingress_subdomain
+        ttl     = 300
+        records = [var.aks_ingress_public_ip]
+      }
+    ] : []
+  )
 }

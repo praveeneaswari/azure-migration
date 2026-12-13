@@ -40,24 +40,20 @@ spec:
             - gunicorn
           args:
             - --bind
-            - 0.0.0.0:8443
+            - 0.0.0.0:8080
             - --workers
             - "2"
             - --threads
             - "4"
             - --timeout
             - "30"
-            - --certfile
-            - /etc/sample-app/tls/tls.crt
-            - --keyfile
-            - /etc/sample-app/tls/tls.key
             - app:app
           ports:
-            - containerPort: 8443
-              name: https
+            - containerPort: 8080
+              name: http
           env:
             - name: APP_ENV
-              value: sandbox
+              value: staging
             - name: APP_VERSION
               value: "TAG_PLACEHOLDER"
           resources:
@@ -70,34 +66,29 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            privileged: false
             capabilities:
               drop: ["ALL"]
           readinessProbe:
             httpGet:
               path: /readyz
-              port: 8443
-              scheme: HTTPS
+              port: 8080
+              scheme: HTTP
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 8443
-              scheme: HTTPS
+              port: 8080
+              scheme: HTTP
             initialDelaySeconds: 15
             periodSeconds: 30
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            - name: tls
-              mountPath: /etc/sample-app/tls
-              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
-        - name: tls
-          secret:
-            secretName: sample-app-tls
 ---
 apiVersion: v1
 kind: Service
@@ -106,16 +97,40 @@ metadata:
   namespace: app
   labels:
     app.kubernetes.io/name: sample-app
-  annotations:
-    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
-    service.beta.kubernetes.io/azure-load-balancer-ipv4: "APP_ROUTING_PRIVATE_IP_PLACEHOLDER"
 spec:
-  type: LoadBalancer
-  loadBalancerSourceRanges:
-    - 172.23.0.0/16
+  type: ClusterIP
   selector:
     app.kubernetes.io/name: sample-app
   ports:
-    - name: https
-      port: 443
-      targetPort: 8443
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sample-app
+  namespace: app
+  labels:
+    app.kubernetes.io/name: sample-app
+    app.kubernetes.io/managed-by: github-actions
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - APP_HOSTNAME_PLACEHOLDER
+      secretName: sample-app-tls
+  rules:
+    - host: APP_HOSTNAME_PLACEHOLDER
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: sample-app
+                port:
+                  number: 80
