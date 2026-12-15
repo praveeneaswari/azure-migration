@@ -40,7 +40,11 @@ compute_options = {
 # New deployment ID resets the three-hour sandbox expiry.
 deployment_id = "aks-sandbox-20261211"
 # GitHub Actions service-principal object ID for sandbox image deployment.
-github_actions_principal_id = "8359ce06-e642-451b-8fa5-9d87bf769c83"
+# Must match the CURRENT service principal object ID of app registration
+# cb37f833-edb2-4a15-854e-80d53d498a17 (the SP object changes if the
+# service principal is deleted and recreated — check with:
+#   az ad sp show --id <client-id> --query id -o tsv).
+github_actions_principal_id = "20d9771a-a980-4996-9d9f-7e641a45bab8"
 
 # --- SSH (root var.ssh → every Linux build: VM, VMSS, AKS nodes) ------------
 # Pinned to the operator's key so `ssh-rsa.pem` (the private half) authenticates

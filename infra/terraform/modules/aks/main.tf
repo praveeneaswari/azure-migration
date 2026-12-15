@@ -237,6 +237,14 @@ resource "azurerm_kubernetes_cluster_node_pool" "user" {
   os_disk_type          = var.sandbox ? "Managed" : "Ephemeral"
   tags                  = var.tags
 
+  # Match the AKS defaults so refresh doesn't produce perpetual drift
+  # (same block as the system pool above).
+  upgrade_settings {
+    max_surge                     = "10%"
+    drain_timeout_in_minutes      = 0
+    node_soak_duration_in_minutes = 0
+  }
+
   node_labels = {
     "node-type" = "user"
   }
