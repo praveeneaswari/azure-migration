@@ -299,14 +299,18 @@ resource "azurerm_network_security_group" "aks_nodes" {
   dynamic "security_rule" {
     for_each = var.aks_public_lb_enabled ? [1] : []
     content {
-      name                       = "allow-internet-ingress-lb-in"
-      priority                   = 105
-      direction                  = "Inbound"
-      access                     = "Allow"
-      protocol                   = "Tcp"
-      source_port_range          = "*"
-      destination_port_ranges    = var.aks_public_lb_nodeports
-      source_address_prefix      = "Internet"
+      name                    = "allow-internet-ingress-lb-in"
+      priority                = 105
+      direction               = "Inbound"
+      access                  = "Allow"
+      protocol                = "Tcp"
+      source_port_range       = "*"
+      # The AKS-managed LB rules forward internet traffic to the Service
+      # ports (80/443) on the node NICs, not to the NodePorts, so both must
+      # be open here. Health probes to the NodePorts come from the
+      # AzureLoadBalancer service tag and are allowed by rules 110/116.
+      destination_port_ranges = distinct(concat(["80", "443"], var.aks_public_lb_nodeports))
+      source_address_prefix   = "Internet"
       destination_address_prefix = "*"
     }
   }

@@ -154,7 +154,8 @@ resource "azurerm_kubernetes_cluster" "main" {
     name           = "system"
     vm_size        = var.vm_size
     vnet_subnet_id = var.node_subnet_id
-    # Two fixed nodes fit the sandbox's four-vCPU Dsv5 quota; no user pool is created.
+    # Sandbox: aks_node_count=1 → one system node, leaving two of the
+    # four-vCPU regional quota for the user pool below.
     zones                   = var.sandbox ? ["1", "3"] : ["1", "2", "3"]
     node_count              = var.node_count
     auto_scaling_enabled    = !var.sandbox
@@ -216,29 +217,35 @@ resource "azurerm_role_assignment" "cluster_admin" {
 
 # --- System node pool lives in default_node_pool (azurerm 4.x, see above) ---
 
-# --- User pool (template — clone per workload team) ------------------------
+# --- User pool (sandbox runs system + user pools; clone per workload team) --
 
 resource "azurerm_kubernetes_cluster_node_pool" "user" {
-  count                 = var.sandbox ? 0 : 1
+  count                 = 1
   name                  = "user01"
   kubernetes_cluster_id = azurerm_kubernetes_cluster.main.id
   vm_size               = var.vm_size
   node_count            = var.node_count
   vnet_subnet_id        = var.node_subnet_id
   mode                  = "User"
-  zones                 = ["1", "2", "3"]
-  auto_scaling_enabled  = true # azurerm 4.x rename (was enable_auto_scaling)
-  min_count             = 1
-  max_count             = 10
-  os_disk_size_gb       = 128
-  os_disk_type          = "Ephemeral"
+  zones                 = var.sandbox ? ["1", "3"] : ["1", "2", "3"]
+  auto_scaling_enabled  = !var.sandbox # azurerm 4.x rename (was enable_auto_scaling)
+  min_count             = var.sandbox ? null : 1
+  max_count             = var.sandbox ? null : 10
+  # D2s_v5 sandbox nodes take Managed OS disks; the larger non-sandbox VMs
+  # have enough temp storage for Ephemeral.
+  os_disk_size_gb       = var.sandbox ? 64 : 128
+  os_disk_type          = var.sandbox ? "Managed" : "Ephemeral"
   tags                  = var.tags
 
   node_labels = {
     "node-type" = "user"
   }
 
-  node_taints = ["workload=standard:NoSchedule"]
+  # The sandbox's system pods need ~2.6 CPU while a single system node has
+  # ~1.9, so system components must be schedulable on the user pool too —
+  # no isolation taint there. Larger environments keep the workload taint;
+  # the sample app still pins itself to this pool via node-type=user.
+  node_taints = var.sandbox ? [] : ["workload=standard:NoSchedule"]
 }
 
 # --- Identity: ACR pull for kubelet + workload identity for pods ----------

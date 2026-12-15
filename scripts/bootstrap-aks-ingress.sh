@@ -161,6 +161,14 @@ invoke_aks "kubectl apply -f namespaces.yaml" "$workdir/namespaces.yaml"
 echo "Applying ingress-nginx ($INGRESS_NGINX_CHART_VERSION)..."
 invoke_aks "kubectl apply -f ingress-nginx.yaml" "$workdir/ingress-nginx.yaml"
 
+# The chart labels the Service ports appProtocol http/https, which makes the
+# AKS cloud provider create HTTP/HTTPS Load Balancer probes. Those probes hit
+# the controller's default backend (/ → 404) and fail, DipAvailability stays
+# 0, and the Standard LB silently drops every inbound internet flow. Strip
+# appProtocol so the probes are plain TCP against the open nodePorts.
+echo "Stripping appProtocol from the ingress Service (TCP health probes)..."
+invoke_aks "kubectl patch service ingress-nginx-controller -n ingress-nginx -p '{\"spec\":{\"ports\":[{\"port\":80,\"appProtocol\":null},{\"port\":443,\"appProtocol\":null}]}}' && kubectl get service ingress-nginx-controller -n ingress-nginx -o jsonpath='{.spec.ports}'"
+
 echo "Applying cert-manager CRDs ($CERT_MANAGER_CHART_VERSION)..."
 invoke_aks "kubectl apply --server-side --force-conflicts -f cert-manager-crds.yaml" "$workdir/cert-manager-crds.yaml"
 

@@ -27,8 +27,9 @@ subnets = {
 }
 
 # --- Compute options (docs/03) --------------------------------------------
-# AKS only for this sandbox run: two D2s_v5 system nodes use the four-vCPU
-# Dsv5 quota. Other compute platforms are disabled.
+# AKS only for this sandbox run: one D2s_v5 system node + one D2s_v5 user
+# node (aks_node_count=1 each) use the four-vCPU regional quota. Other
+# compute platforms are disabled.
 compute_options = {
   aks           = true
   containerapps = false
@@ -96,9 +97,10 @@ defender_plans = {
   cloud_posture      = false
 }
 
-# Smallest sensible sizes
+# Smallest sensible sizes — one node per pool keeps2×D2s_v5 = 4 vCPUs,
+# exactly the sandbox's regional quota (system pool + user pool).
 vm_sku          = "Standard_D2s_v5"
-aks_node_count  = 2
+aks_node_count  = 1
 aks_vm_size     = "Standard_D2s_v5"
 appsvc_plan_sku = "B1"
 

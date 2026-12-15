@@ -25,6 +25,17 @@ spec:
         app.kubernetes.io/managed-by: github-actions
     spec:
       automountServiceAccountToken: false
+      # System + user node pool split: workloads pin to the user pool via
+      # node-type=user (system components use node-type=system). The
+      # toleration matches the workload taint applied to user pools outside
+      # the sandbox, so this manifest works in both environments.
+      nodeSelector:
+        node-type: user
+      tolerations:
+        - key: workload
+          operator: Equal
+          value: standard
+          effect: NoSchedule
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
