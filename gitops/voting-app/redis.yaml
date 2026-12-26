@@ -28,7 +28,7 @@ spec:
               containerPort: 6379
           resources:
             requests:
-              cpu: 25m
+              cpu: 1m # floor request — see vote.yaml for the quota rationale
               memory: 32Mi
             limits:
               cpu: 250m

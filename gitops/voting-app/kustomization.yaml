@@ -13,3 +13,4 @@ resources:
   - result.yaml
   - worker.yaml
   - ingress.yaml
+  - results-ingress.yaml

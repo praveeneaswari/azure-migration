@@ -1,7 +1,12 @@
 # Public entry point for the voting app — served by the SECOND ingress-nginx
 # LoadBalancer (DNS label "nw-voting"), so the two apps each keep their own
-# hostname and certificate. The vote UI uses absolute paths, so it owns the
-# root of this host and "/results" is routed to the tally service.
+# hostname and certificate. The vote UI owns the root of this host.
+#
+# The upstream result page hard-codes absolute root paths for its assets
+# (/stylesheets, /socket.io.js, /angular.min.js, /app.js) and connects to
+# socket.io at /socket.io — none of which the vote app serves — so they are
+# routed straight to the result service here. The chart page itself lives
+# under "/results" on voting-results-ingress (which strips the prefix).
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -23,7 +28,30 @@ spec:
     - host: nw-voting.malaysiawest.cloudapp.azure.com
       http:
         paths:
-          - path: /results
+          # /socket.io Prefix also matches /socket.io.js (the client bundle
+          # served by express.static from the result views directory).
+          - path: /socket.io
+            pathType: Prefix
+            backend:
+              service:
+                name: result
+                port:
+                  number: 80
+          - path: /stylesheets
+            pathType: Prefix
+            backend:
+              service:
+                name: result
+                port:
+                  number: 80
+          - path: /angular.min.js
+            pathType: Prefix
+            backend:
+              service:
+                name: result
+                port:
+                  number: 80
+          - path: /app.js
             pathType: Prefix
             backend:
               service:

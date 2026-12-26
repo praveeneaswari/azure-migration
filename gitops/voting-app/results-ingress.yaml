@@ -1,0 +1,36 @@
+# The live tally chart under /results. The upstream result app serves its
+# page only at "/", so this ingress rewrites the prefix away before proxying
+# ($1 = separator, $2 = rest of the path; "/results" -> "/"). The page's
+# absolute asset and socket.io paths are routed by the main voting ingress.
+#
+# Separate Ingress object on purpose: rewrite-target applies to every path
+# in an ingress, and the vote paths must not be rewritten.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: voting-results
+  namespace: voting
+  labels:
+    app.kubernetes.io/name: example-voting-app
+    app.kubernetes.io/managed-by: argocd
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - nw-voting.malaysiawest.cloudapp.azure.com
+      secretName: voting-tls
+  rules:
+    - host: nw-voting.malaysiawest.cloudapp.azure.com
+      http:
+        paths:
+          - path: /results(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: result
+                port:
+                  number: 80

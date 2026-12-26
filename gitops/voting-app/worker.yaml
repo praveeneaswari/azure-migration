@@ -23,7 +23,7 @@ spec:
           image: dockersamples/examplevotingapp_worker:latest
           resources:
             requests:
-              cpu: 100m
+              cpu: 1m # floor request — see vote.yaml for the quota rationale
               memory: 128Mi
             limits:
               cpu: 500m
