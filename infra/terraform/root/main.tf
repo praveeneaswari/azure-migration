@@ -202,6 +202,21 @@ resource "azurerm_role_assignment" "github_actions_app_writer" {
   skip_service_principal_aad_check = true
 }
 
+# The GitOps pipeline (argocd-app.yml) installs Argo CD itself, which means
+# cluster-scoped resources: namespaces, CRDs, ClusterRoles. Azure RBAC for
+# Kubernetes maps this principal's ARM identity into Kubernetes, so — beyond
+# the namespace-scoped Writer above (sample-app pipeline) — it needs
+# cluster-admin there to bootstrap and operate the Argo CD control plane.
+resource "azurerm_role_assignment" "github_actions_aks_cluster_admin" {
+  count = var.environment == "sandbox" && var.compute_options.aks && var.github_actions_principal_id != "" ? 1 : 0
+
+  scope                            = module.aks[0].cluster_id
+  role_definition_name             = "Azure Kubernetes Service RBAC Cluster Admin"
+  principal_id                     = var.github_actions_principal_id
+  principal_type                   = "ServicePrincipal"
+  skip_service_principal_aad_check = true
+}
+
 # --- 4. Network (hub + spoke VNets, NSGs, UDRs, WAF) ----------------------
 
 module "network" {
