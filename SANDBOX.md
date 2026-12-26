@@ -45,12 +45,15 @@ did not return regional SKU prices during setup. The optional $150 monthly
 budget sends 80%/100% notifications and **does not stop deployment or
 charges**; it is not currently provisioned. The Free Trial spending limit is
 the only billing-level cap; verify that it is active before applying. The
-current AKS-only run records a three-hour expiry, but no automated cleanup is
-configured, so manually destroy the sandbox after the demo.
+current AKS-only run records a **72-hour expiry** (`sandbox_expires_at` in
+Terraform state), and the scheduled `sandbox-cleanup` workflow destroys the
+sandbox automatically when that time passes; use `operation=destroy` in
+`sandbox.yml` to destroy it immediately.
 
-The prior bootstrap and sandbox resources were destroyed. The AKS sandbox is
-deployed, but its three-hour expiry does not delete resources; no scheduled
-cleanup is configured, so manually run the destroy plan after the demo.
+The prior bootstrap and sandbox resources were destroyed and the sandbox was
+rebuilt on 2026-12-26. Its 72-hour expiry is enforced by the scheduled
+`sandbox-cleanup` workflow, which reads `sandbox_expires_at` from Terraform
+state and runs the destroy plan when the deadline passes.
 
 > dev/uat run the same cost discipline on a schedule: P4 stops their AKS/VMSS
 > every Friday 20:00 SGT and starts it Monday 08:00 SGT — full audit and

@@ -244,7 +244,7 @@ jobs:
           echo "::error::Public HTTPS health check failed at $url/healthz"
           exit 1
 
-      - name: Start the three-hour expiry window
+      - name: Start the 72-hour expiry window
         run: |
           terraform -chdir=infra/terraform/root plan -input=false \
             -var-file=envs/sandbox.tfvars \

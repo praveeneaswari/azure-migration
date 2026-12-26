@@ -297,7 +297,7 @@ variable "container_probe_path" {
 }
 
 variable "deployment_id" {
-  description = "CI run ID used to reset the sandbox's three-hour expiration."
+  description = "CI run ID used to reset the sandbox's 72-hour expiration."
   type        = string
   default     = "manual"
 }

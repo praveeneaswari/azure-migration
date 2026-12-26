@@ -114,9 +114,9 @@ Terraform deployment for the Free Trial sandbox. It creates a saved plan first;
 environment approval, builds the sample app, updates Container Apps to the
 commit image (App Service is disabled in this sandbox because Malaysia West
 has no available B1 capacity), and checks `/healthz` over
-trusted HTTPS from the Container Apps platform hostname. A separate job
-destroys the sandbox after three hours, with an independent scheduled cleanup
-as a fallback if the deployment run is cancelled. Immediate destroy is also
+trusted HTTPS from the Container Apps platform hostname. The scheduled
+`sandbox-cleanup` workflow destroys the sandbox at its 72-hour expiry
+(`sandbox_expires_at` in Terraform state); immediate destroy is also
 available through `operation=destroy`.
 
 The separate `.github/workflows/aks-cicd.yml` tests and scans the sample app
