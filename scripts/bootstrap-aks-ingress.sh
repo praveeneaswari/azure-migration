@@ -236,13 +236,14 @@ for attempt in $(seq 1 30); do
   result="$(az aks command invoke \
     --resource-group "$AKS_RESOURCE_GROUP" \
     --name "$AKS_CLUSTER_NAME" \
-    --command "kubectl get service ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}' && echo '|' && kubectl get service ingress-nginx-controller-voting -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}'" \
+    --command "kubectl get service ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}' && echo && kubectl get service ingress-nginx-controller-voting -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}'" \
     --output json)"
   exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
   logs="$(printf '%s\n' "$result" | jq -r '.logs // empty' | tr -d '\r')"
   if [[ "$exit_code" == "0" ]]; then
-    app_ip="$(printf '%s\n' "$logs" | head -n 1 | cut -d'|' -f1 | tr -d '[:space:]')"
-    voting_ip="$(printf '%s\n' "$logs" | head -n 1 | cut -d'|' -f2 | tr -d '[:space:]')"
+    # The remote command prints "<ip-a>\n<ip-b>" (echo separates the lines).
+    app_ip="$(printf '%s\n' "$logs" | head -n 1 | tr -d '[:space:]')"
+    voting_ip="$(printf '%s\n' "$logs" | tail -n 1 | tr -d '[:space:]')"
     if [[ "$app_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$voting_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       echo "Sample-app ingress LoadBalancer IP: $app_ip"
       echo "Voting-app ingress LoadBalancer IP:  $voting_ip"
