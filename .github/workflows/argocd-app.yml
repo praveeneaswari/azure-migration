@@ -83,14 +83,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # manifests/install.yaml creates no Namespace object, and its CRDs
-          # exceed client-side apply's 262KB last-applied annotation limit —
-          # same server-side treatment as the cert-manager CRDs in
-          # scripts/bootstrap-aks-ingress.sh.
+          # manifests/install.yaml creates no Namespace object and carries no
+          # namespace metadata on its objects (they land in whatever namespace
+          # kubectl is pointed at), so create argocd first and apply with
+          # -n argocd. Its CRDs exceed client-side apply's 262KB last-applied
+          # annotation limit — same server-side treatment as the cert-manager
+          # CRDs in scripts/bootstrap-aks-ingress.sh.
           result="$(az aks command invoke \
             --resource-group "$AKS_RESOURCE_GROUP" \
             --name "$AKS_CLUSTER_NAME" \
-            --command "kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f - && kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/$ARGOCD_VERSION/manifests/install.yaml" \
+            --command "kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f - && kubectl apply -n argocd --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/$ARGOCD_VERSION/manifests/install.yaml" \
             --output json)"
           printf '%s\n' "$result" | jq -r '.logs // empty'
           exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
