@@ -1,0 +1,39 @@
+# Public entry point for the voting app — served by the SECOND ingress-nginx
+# LoadBalancer (DNS label "nw-voting"), so the two apps each keep their own
+# hostname and certificate. The vote UI uses absolute paths, so it owns the
+# root of this host and "/results" is routed to the tally service.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: voting
+  namespace: voting
+  labels:
+    app.kubernetes.io/name: example-voting-app
+    app.kubernetes.io/managed-by: argocd
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - nw-voting.malaysiawest.cloudapp.azure.com
+      secretName: voting-tls
+  rules:
+    - host: nw-voting.malaysiawest.cloudapp.azure.com
+      http:
+        paths:
+          - path: /results
+            pathType: Prefix
+            backend:
+              service:
+                name: result
+                port:
+                  number: 80
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: vote
+                port:
+                  number: 80

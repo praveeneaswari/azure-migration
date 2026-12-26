@@ -17,7 +17,7 @@ import os
 import time
 from typing import Any
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, render_template, request
 
 app = Flask(__name__)
 
@@ -35,6 +35,12 @@ START_TIME = time.time()
 APP_ENV = os.environ.get("APP_ENV", "dev")
 APP_VERSION = os.environ.get("APP_VERSION", "0.0.0")
 CONNECTION_STRING = os.environ.get("APPINSIGHTS_CONNECTIONSTRING", "")
+
+
+@app.route("/")
+def index() -> Any:
+    """Animated landing page — self-contained CSS/JS, no external assets."""
+    return render_template("index.html", env=APP_ENV, version=APP_VERSION)
 
 
 @app.route("/healthz")

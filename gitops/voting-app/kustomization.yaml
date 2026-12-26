@@ -1,0 +1,15 @@
+# Kustomize root for the example-voting-app (Argo CD sync source).
+# Render check: kubectl kustomize gitops/voting-app
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: voting
+
+resources:
+  - namespace.yaml
+  - redis.yaml
+  - db.yaml
+  - vote.yaml
+  - result.yaml
+  - worker.yaml
+  - ingress.yaml

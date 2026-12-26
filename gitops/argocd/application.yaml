@@ -1,0 +1,39 @@
+# Argo CD Application — deploys the example-voting-app from this repository.
+# The cluster is private, so this CR is pushed by .github/workflows/argocd-app.yml
+# through `az aks command invoke` rather than applied by a local kubectl.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: voting-app
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: example-voting-app
+    app.kubernetes.io/managed-by: argocd-app-workflow
+  finalizers:
+    # Cascade-delete the voting resources if the Application is deleted.
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/praveeneaswari/azure-migration.git
+    targetRevision: main
+    path: gitops/voting-app
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: voting
+  syncPolicy:
+    # Git is the source of truth: every push to main under gitops/voting-app
+    # is applied automatically, drifted state is rolled back (selfHeal) and
+    # resources removed from git are pruned from the cluster.
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      # namespace.yaml creates the namespace (with its PSA labels).
+      - CreateNamespace=false
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

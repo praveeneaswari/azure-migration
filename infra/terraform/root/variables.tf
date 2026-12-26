@@ -108,7 +108,7 @@ variable "aks_public_ingress_subdomain" {
 }
 
 variable "aks_public_lb_nodeports" {
-  description = "Pinned HTTP and HTTPS NodePorts for the public AKS ingress LoadBalancer."
+  description = "NodePorts open to the Internet for the public AKS ingress LoadBalancers (sample app + voting app)."
   type        = list(string)
   default     = ["30080", "30443"]
 }

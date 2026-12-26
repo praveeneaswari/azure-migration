@@ -1,0 +1,364 @@
+name: Argo CD GitOps
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "gitops/**"
+      - ".github/workflows/argocd-app.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "gitops/**"
+      - ".github/workflows/argocd-app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: argocd-gitops
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate GitOps manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Render Kustomize overlay
+        run: |
+          set -euo pipefail
+          kubectl kustomize gitops/voting-app > /dev/null
+          echo "gitops/voting-app renders cleanly with kustomize."
+
+      - name: YAML syntax check
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet pyyaml
+          python - <<'PY'
+          import glob
+          import yaml
+
+          for path in sorted(glob.glob("gitops/**/*.yaml", recursive=True)):
+              with open(path, encoding="utf-8") as fh:
+                  docs = [d for d in yaml.safe_load_all(fh) if d]
+              if not docs:
+                  raise SystemExit(f"{path}: no YAML documents found")
+              print(f"OK {path} ({len(docs)} document(s))")
+          PY
+
+  deploy:
+    name: Install Argo CD and sync voting app
+    if: github.event_name == 'workflow_dispatch' || (github.ref == 'refs/heads/main' && github.event_name != 'pull_request')
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: sandbox
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AKS_RESOURCE_GROUP: rg-nw-sandbox-spoke
+      AKS_CLUSTER_NAME: aks-nw-sandbox
+      ARGOCD_VERSION: v3.6.7
+      APP_HOSTNAME: nw-staging-app.malaysiawest.cloudapp.azure.com
+      VOTING_HOSTNAME: nw-voting.malaysiawest.cloudapp.azure.com
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install pinned Argo CD
+        shell: bash
+        run: |
+          set -euo pipefail
+          # manifests/install.yaml creates no Namespace object, and its CRDs
+          # exceed client-side apply's 262KB last-applied annotation limit —
+          # same server-side treatment as the cert-manager CRDs in
+          # scripts/bootstrap-aks-ingress.sh.
+          result="$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f - && kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/$ARGOCD_VERSION/manifests/install.yaml" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Argo CD install failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
+
+      - name: Wait for Argo CD control plane
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl rollout status deployment/argocd-server -n argocd --timeout=300s && kubectl rollout status deployment/argocd-repo-server -n argocd --timeout=300s && kubectl wait --for=condition=Established crd/applications.argoproj.io --timeout=60s" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Argo CD control plane did not become ready (exit $exit_code)."
+            exit "$exit_code"
+          fi
+
+      - name: Serve the UI under /argocd
+        shell: bash
+        run: |
+          set -euo pipefail
+          # argocd-server reads these keys from argocd-cmd-params-cm as env
+          # vars at pod start, so patch the ConfigMap then restart the server.
+          result="$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl patch configmap argocd-cmd-params-cm -n argocd --type merge -p '{\"data\":{\"server.insecure\":\"true\",\"server.rootpath\":\"/argocd\"}}' && kubectl rollout restart deployment/argocd-server -n argocd && kubectl rollout status deployment/argocd-server -n argocd --timeout=180s" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Failed to enable the /argocd UI path (exit $exit_code)."
+            exit "$exit_code"
+          fi
+
+      - name: Apply Argo CD UI ingress
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp gitops/argocd/ui-ingress.yaml ui-ingress.yaml
+          trap 'rm -f ui-ingress.yaml' EXIT
+          result="$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl apply -f ui-ingress.yaml" \
+            --file ui-ingress.yaml \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::UI ingress apply failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
+
+      - name: Register private repository credentials
+        shell: bash
+        env:
+          ARGOCD_GITHUB_TOKEN: ${{ secrets.ARGOCD_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ARGOCD_GITHUB_TOKEN" ]]; then
+            echo "::error::Set the ARGOCD_GITHUB_TOKEN repository secret (gh secret set ARGOCD_GITHUB_TOKEN --body \"\$(gh auth token)\")."
+            exit 1
+          fi
+          # Argo CD clones this private repo as the repo-server, so it needs a
+          # credential Secret labelled argocd.argoproj.io/secret-type=repository.
+          # The token never appears in the command itself — only in the file,
+          # which is deleted right after the apply.
+          cat > argocd-repo-secret.yaml <<EOF
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: argocd-repo-azure-migration
+            namespace: argocd
+            labels:
+              argocd.argoproj.io/secret-type: repository
+          stringData:
+            type: git
+            url: https://github.com/praveeneaswari/azure-migration.git
+            username: x-access-token
+            password: "${ARGOCD_GITHUB_TOKEN}"
+          EOF
+          trap 'rm -f argocd-repo-secret.yaml' EXIT
+          result="$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl apply -f argocd-repo-secret.yaml" \
+            --file argocd-repo-secret.yaml \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Repository credential apply failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
+
+      - name: Apply the voting-app Application CR
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp gitops/argocd/application.yaml application.yaml
+          trap 'rm -f application.yaml' EXIT
+          result="$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl apply -f application.yaml" \
+            --file application.yaml \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::AKS command returned no valid exit code."
+            exit 1
+          fi
+          if [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Application CR apply failed with exit code $exit_code."
+            exit "$exit_code"
+          fi
+
+      - name: Wait for voting app to sync and go healthy
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Auto-sync is on: this polls until Argo CD reports both Synced and
+          # Healthy (image pulls for the voting stack happen during this wait).
+          for attempt in $(seq 1 40); do
+            result="$(az aks command invoke \
+              --resource-group "$AKS_RESOURCE_GROUP" \
+              --name "$AKS_CLUSTER_NAME" \
+              --command "kubectl -n argocd get application voting-app -o jsonpath='{.status.sync.status} {.status.health.status}'" \
+              --output json)"
+            exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+            logs="$(printf '%s\n' "$result" | jq -r '.logs // empty' | tr -d '\r\n')"
+            if [[ "$exit_code" == "0" && "$logs" == "Synced Healthy" ]]; then
+              echo "Application voting-app is Synced and Healthy."
+              exit 0
+            fi
+            echo "Waiting for Synced+Healthy (attempt $attempt/40; current: ${logs:-no status})..."
+            sleep 15
+          done
+
+          echo "::error::voting-app never reached Synced+Healthy."
+          az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl -n argocd get application voting-app -o jsonpath='{.status}'; echo; kubectl -n argocd get events --sort-by=.lastTimestamp | tail -n 30; kubectl -n voting get pods,ingress -o wide" \
+            --output json | jq -r '.logs // empty'
+          exit 1
+
+      - name: Wait for voting ingress and TLS certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            result="$(az aks command invoke \
+              --resource-group "$AKS_RESOURCE_GROUP" \
+              --name "$AKS_CLUSTER_NAME" \
+              --command "kubectl get ingress voting -n voting -o jsonpath='{.status.loadBalancer.ingress[0].ip}' && echo '|' && kubectl get secret voting-tls -n voting -o jsonpath='{.data.tls\.crt}' | wc -c" \
+              --output json)"
+            exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+            logs="$(printf '%s\n' "$result" | jq -r '.logs // empty' | tr -d '\r')"
+            if [[ "$exit_code" == "0" ]]; then
+              ingress_ip="$(printf '%s\n' "$logs" | head -n 1 | cut -d'|' -f1 | tr -d '[:space:]')"
+              cert_bytes="$(printf '%s\n' "$logs" | tail -n 1 | tr -d '[:space:]')"
+              if [[ "$ingress_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "${cert_bytes:-0}" =~ ^[0-9]+$ ]] && (( cert_bytes > 0 )); then
+                echo "Voting ingress IP: $ingress_ip; Let's Encrypt TLS secret populated ($cert_bytes bytes)."
+                exit 0
+              fi
+            fi
+            echo "Waiting for voting ingress IP and TLS secret (attempt $attempt/30)..."
+            sleep 10
+          done
+
+          echo "::error::Voting ingress or TLS certificate did not become ready in time."
+          az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl describe ingress voting -n voting; kubectl get events -n voting --sort-by=.lastTimestamp | tail -n 20" \
+            --output json | jq -r '.logs // empty'
+          exit 1
+
+      - name: Verify public endpoints from outside
+        shell: bash
+        run: |
+          set -euo pipefail
+          for url in \
+            "https://$VOTING_HOSTNAME/" \
+            "https://$VOTING_HOSTNAME/results" \
+            "https://$APP_HOSTNAME/argocd/"; do
+            for attempt in $(seq 1 24); do
+              if body="$(curl --fail --silent --show-error --max-time 10 "$url")"; then
+                echo "OK $url (${#body} bytes)"
+                break
+              fi
+              if [[ "$attempt" -eq 24 ]]; then
+                echo "::error::Public HTTPS check failed at $url"
+                exit 1
+              fi
+              echo "Waiting for trusted TLS and HTTP success at $url (attempt $attempt/24)..."
+              sleep 10
+            done
+          done
+
+          # The sample app is deployed by the concurrent aks-cicd workflow —
+          # report but do not fail if it is still rolling out.
+          if curl --fail --silent --show-error --max-time 10 "https://$APP_HOSTNAME/healthz"; then
+            echo "Sample-app healthz is answering."
+          else
+            echo "::warning::Sample-app /healthz not answering yet (aks-cicd workflow may still be running)."
+          fi
+
+      - name: Add deployment summary
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          password="$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d" \
+            --output json | jq -r '.logs // empty' | tr -d '\r\n')"
+          {
+            echo "## Argo CD GitOps deployment"
+            echo "- Argo CD \`$ARGOCD_VERSION\` installed in namespace \`argocd\`"
+            echo "- Application \`voting-app\` → \`gitops/voting-app\` @ \`main\` (auto-sync, prune, self-heal)"
+            echo "- Voting app: https://$VOTING_HOSTNAME/ (ballot) — live tally at https://$VOTING_HOSTNAME/results"
+            echo "- Argo CD UI: https://$APP_HOSTNAME/argocd — login user \`admin\`"
+            if [[ -n "$password" ]]; then
+              echo "- Argo CD initial password: \`$password\`"
+            else
+              echo "- Argo CD initial password: not found (argocd-initial-admin-secret); reset with \`argocd account update-password\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect diagnostics on failure
+        if: failure()
+        continue-on-error: true
+        shell: bash
+        run: |
+          az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl -n argocd get application voting-app -o yaml 2>/dev/null; kubectl -n argocd get pods -o wide; kubectl -n argocd get events --sort-by=.lastTimestamp | tail -n 30; kubectl -n voting get pods,ingress,secrets -o wide 2>/dev/null; kubectl -n voting get events --sort-by=.lastTimestamp | tail -n 30" \
+            --output json | jq -r '.logs // empty'

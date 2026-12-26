@@ -1,5 +1,6 @@
 # sandbox — temporary Free Trial environment (see SANDBOX.md)
-# The sandbox workflow destroys this environment three hours after deployment.
+# The sandbox-cleanup workflow destroys this environment 72 hours after
+# deployment (sandbox_expires_at in Terraform state).
 
 environment = "sandbox"
 location    = "malaysiawest"
@@ -37,14 +38,19 @@ compute_options = {
   vmss          = false
 }
 
-# New deployment ID resets the three-hour sandbox expiry.
-deployment_id = "aks-sandbox-20261211"
+# New deployment ID resets the sandbox expiry window (72 hours).
+deployment_id = "aks-sandbox-20261226"
 # GitHub Actions service-principal object ID for sandbox image deployment.
 # Must match the CURRENT service principal object ID of app registration
-# cb37f833-edb2-4a15-854e-80d53d498a17 (the SP object changes if the
-# service principal is deleted and recreated — check with:
+# github-azure-migration-sandbox (the SP object changes if the service
+# principal is deleted and recreated — check with:
 #   az ad sp show --id <client-id> --query id -o tsv).
-github_actions_principal_id = "20d9771a-a980-4996-9d9f-7e641a45bab8"
+github_actions_principal_id = "f7a8585e-530d-4734-95dc-3c982ca04ed2"
+
+# NodePorts open to the Internet via NSG rule 105: the sample-app ingress
+# LoadBalancer (30080/30443) and the voting-app ingress LoadBalancer
+# (30081/30444). AzureLoadBalancer probes to these are covered by rule 116.
+aks_public_lb_nodeports = ["30080", "30443", "30081", "30444"]
 
 # --- SSH (root var.ssh → every Linux build: VM, VMSS, AKS nodes) ------------
 # Pinned to the operator's key so `ssh-rsa.pem` (the private half) authenticates

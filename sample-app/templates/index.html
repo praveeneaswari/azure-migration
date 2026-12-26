@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sample-app — {{ env }}</title>
+<style>
+  :root {
+    --ink: #e6edf3;
+    --muted: #9fb3c8;
+    --dim: #7d93aa;
+    --teal: #4fd1c5;
+    --violet: #7c5cff;
+    --pink: #ff6b9d;
+    --green: #3ddc97;
+    --amber: #ffb454;
+    --red: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: var(--ink);
+    background: linear-gradient(135deg, #0f2027, #203a43, #2c5364, #0f2027);
+    background-size: 320% 320%;
+    animation: gradient-shift 20s ease infinite;
+    overflow: hidden;
+  }
+  @keyframes gradient-shift {
+    0%, 100% { background-position: 0% 50%; }
+    50% { background-position: 100% 50%; }
+  }
+
+  /* Floating blurred orbs */
+  .orb {
+    position: fixed;
+    border-radius: 50%;
+    filter: blur(70px);
+    opacity: 0.35;
+    animation: float 14s ease-in-out infinite;
+    pointer-events: none;
+  }
+  .orb.one   { width: 360px; height: 360px; background: var(--teal);   top: -100px; left: -80px; }
+  .orb.two   { width: 300px; height: 300px; background: var(--violet); bottom: -90px; right: -60px; animation-delay: -5s; }
+  .orb.three { width: 220px; height: 220px; background: var(--pink);   top: 42%; right: 14%; animation-delay: -9s; opacity: 0.22; }
+  @keyframes float {
+    0%, 100% { transform: translate(0, 0) scale(1); }
+    33%      { transform: translate(34px, -28px) scale(1.07); }
+    66%      { transform: translate(-26px, 22px) scale(0.95); }
+  }
+
+  .card {
+    position: relative;
+    z-index: 1;
+    width: min(700px, 92vw);
+    padding: 2.2rem 2.4rem 1.8rem;
+    background: rgba(13, 22, 32, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 20px;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    transform: translateY(26px);
+    animation: rise 0.8s cubic-bezier(0.2, 0.8, 0.2, 1) 0.1s forwards;
+  }
+  @keyframes rise { to { opacity: 1; transform: none; } }
+
+  .badges { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 1rem; }
+  .badge {
+    font-size: 0.7rem;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    padding: 0.3rem 0.65rem;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--muted);
+    opacity: 0;
+    transform: scale(0.8);
+    animation: pop 0.45s cubic-bezier(0.2, 0.9, 0.3, 1.4) forwards;
+  }
+  @keyframes pop { to { opacity: 1; transform: scale(1); } }
+
+  h1 { margin: 0.2rem 0 0.4rem; font-size: clamp(1.9rem, 4.5vw, 2.7rem); font-weight: 700; }
+  h1 .shine {
+    background: linear-gradient(90deg, var(--teal), var(--violet), var(--pink), var(--teal));
+    background-size: 300% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: shine 7s linear infinite;
+  }
+  @keyframes shine { to { background-position: 300% 0; } }
+
+  .lead { margin: 0; color: var(--muted); font-size: 1.02rem; line-height: 1.6; min-height: 1.6em; }
+  .cursor { color: var(--teal); animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 0.8rem;
+    margin: 1.5rem 0 1.3rem;
+  }
+  .stat {
+    padding: 0.9rem 1rem;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    opacity: 0;
+    transform: translateY(12px);
+    animation: pop-up 0.5s ease forwards;
+  }
+  @keyframes pop-up { to { opacity: 1; transform: none; } }
+  .stat .label { font-size: 0.68rem; letter-spacing: 0.11em; text-transform: uppercase; color: var(--dim); }
+  .stat .value { margin-top: 0.3rem; font-size: 1.2rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  .status { display: inline-flex; align-items: center; gap: 0.5rem; }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--green);
+    animation: pulse 1.8s ease-out infinite;
+  }
+  .dot.degraded { background: var(--amber); }
+  .dot.down { background: var(--red); animation-duration: 1s; }
+  @keyframes pulse {
+    0%   { box-shadow: 0 0 0 0 rgba(61, 220, 151, 0.55); }
+    70%  { box-shadow: 0 0 0 12px rgba(61, 220, 151, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(61, 220, 151, 0); }
+  }
+
+  .links { display: flex; gap: 0.7rem; flex-wrap: wrap; }
+  .links a {
+    color: var(--ink);
+    text-decoration: none;
+    font-size: 0.9rem;
+    padding: 0.55rem 0.95rem;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.05);
+    transition: transform 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+    opacity: 0;
+    animation: pop 0.45s ease forwards;
+  }
+  .links a:hover {
+    transform: translateY(-3px);
+    border-color: var(--teal);
+    background: rgba(79, 209, 197, 0.12);
+  }
+
+  footer {
+    margin-top: 1.6rem;
+    font-size: 0.75rem;
+    color: var(--dim);
+    opacity: 0;
+    animation: pop 0.5s ease 1.35s forwards;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
+    body { background-position: 50% 50%; }
+  }
+</style>
+</head>
+<body>
+  <div class="orb one"></div>
+  <div class="orb two"></div>
+  <div class="orb three"></div>
+
+  <main class="card">
+    <div class="badges">
+      <span class="badge" style="animation-delay:.35s">env · {{ env }}</span>
+      <span class="badge" style="animation-delay:.5s">version · {{ version }}</span>
+      <span class="badge" style="animation-delay:.65s">region · malaysiawest</span>
+    </div>
+
+    <h1><span class="shine">sample-app</span></h1>
+    <p class="lead"><span id="typed"></span><span class="cursor">&#9608;</span></p>
+
+    <div class="stats">
+      <div class="stat" style="animation-delay:.75s">
+        <div class="label">Live status</div>
+        <div class="value status"><span class="dot" id="dot"></span><span id="status-text">checking&hellip;</span></div>
+      </div>
+      <div class="stat" style="animation-delay:.9s">
+        <div class="label">Uptime</div>
+        <div class="value" id="uptime">&ndash;</div>
+      </div>
+      <div class="stat" style="animation-delay:1.05s">
+        <div class="label">API latency</div>
+        <div class="value" id="latency">&ndash;</div>
+      </div>
+    </div>
+
+    <div class="links">
+      <a href="/healthz" style="animation-delay:1.1s">/healthz</a>
+      <a href="/readyz" style="animation-delay:1.2s">/readyz</a>
+      <a href="/api/v1/items" style="animation-delay:1.3s">/api/v1/items</a>
+    </div>
+
+    <footer>Deployed by GitHub Actions &rarr; AKS &middot; NGINX Ingress &middot; Let&rsquo;s Encrypt TLS</footer>
+  </main>
+
+<script>
+  // Typewriter subtitle — cycles through build facts.
+  const phrases = [
+    "Hello from Azure!",
+    "CI/CD on GitHub Actions, running on AKS",
+    "Flask + Gunicorn with structured JSON logs",
+    "TLS from Let's Encrypt via cert-manager",
+    "This whole page is pure CSS animation"
+  ];
+  const typed = document.getElementById("typed");
+  let phraseIdx = 0, charIdx = 0, deleting = false;
+
+  function tick() {
+    const phrase = phrases[phraseIdx];
+    if (!deleting) {
+      typed.textContent = phrase.slice(0, ++charIdx);
+      if (charIdx === phrase.length) { deleting = true; return setTimeout(tick, 1900); }
+      setTimeout(tick, 45 + Math.random() * 45);
+    } else {
+      typed.textContent = phrase.slice(0, --charIdx);
+      if (charIdx === 0) { deleting = false; phraseIdx = (phraseIdx + 1) % phrases.length; return setTimeout(tick, 350); }
+      setTimeout(tick, 22);
+    }
+  }
+  setTimeout(tick, 900);
+
+  // Live stats — polled from the real probe endpoints.
+  function formatUptime(totalSeconds) {
+    const h = Math.floor(totalSeconds / 3600);
+    const m = Math.floor((totalSeconds % 3600) / 60);
+    const s = Math.floor(totalSeconds % 60);
+    return (h > 0 ? h + "h " : "") + m + "m " + s + "s";
+  }
+
+  async function poll() {
+    const dot = document.getElementById("dot");
+    const statusText = document.getElementById("status-text");
+    const started = performance.now();
+    try {
+      const health = await fetch("/healthz", { cache: "no-store" }).then((r) => r.json());
+      document.getElementById("latency").textContent = Math.round(performance.now() - started) + " ms";
+      if (health.status === "ok") {
+        dot.className = "dot";
+        statusText.textContent = "Healthy";
+      } else {
+        dot.className = "dot degraded";
+        statusText.textContent = "Degraded";
+      }
+      const ready = await fetch("/readyz", { cache: "no-store" }).then((r) => r.json());
+      if (ready.checks && typeof ready.checks.uptime_seconds === "number") {
+        document.getElementById("uptime").textContent = formatUptime(ready.checks.uptime_seconds);
+      }
+    } catch (e) {
+      dot.className = "dot down";
+      statusText.textContent = "Unreachable";
+      document.getElementById("latency").textContent = "—";
+    }
+  }
+  poll();
+  setInterval(poll, 5000);
+</script>
+</body>
+</html>

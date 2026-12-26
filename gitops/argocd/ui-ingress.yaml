@@ -1,0 +1,35 @@
+# Argo CD UI — served at /argocd on the sample-app hostname, by the SAME
+# ingress-nginx controller. Host-based routing sends /argocd to argocd-server
+# and everything else to the sample app; TLS comes from its own
+# cert-manager-managed certificate (argocd-tls).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: argocd-ui
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: argocd-server
+    app.kubernetes.io/part-of: argocd
+    app.kubernetes.io/managed-by: argocd-app-workflow
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - nw-staging-app.malaysiawest.cloudapp.azure.com
+      secretName: argocd-tls
+  rules:
+    - host: nw-staging-app.malaysiawest.cloudapp.azure.com
+      http:
+        paths:
+          # No rewrite: argocd-server serves its UI under its own
+          # server.rootpath=/argocd, so the prefix must reach it intact.
+          - path: /argocd
+            pathType: Prefix
+            backend:
+              service:
+                name: argocd-server
+                port:
+                  number: 80

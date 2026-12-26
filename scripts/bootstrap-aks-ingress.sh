@@ -8,6 +8,11 @@ AKS_CLUSTER_NAME="${AKS_CLUSTER_NAME:-aks-nw-sandbox}"
 DNS_LABEL="${DNS_LABEL:-nw-staging-app}"
 HTTP_NODEPORT="${HTTP_NODEPORT:-30080}"
 HTTPS_NODEPORT="${HTTPS_NODEPORT:-30443}"
+# Second LoadBalancer Service (same controller pods) that gives the voting
+# app its own public IP + hostname and its own Let's Encrypt certificate.
+VOTING_DNS_LABEL="${VOTING_DNS_LABEL:-nw-voting}"
+VOTING_HTTP_NODEPORT="${VOTING_HTTP_NODEPORT:-30081}"
+VOTING_HTTPS_NODEPORT="${VOTING_HTTPS_NODEPORT:-30444}"
 ACME_EMAIL="${ACME_EMAIL:-}"
 INGRESS_NGINX_CHART_VERSION="${INGRESS_NGINX_CHART_VERSION:-4.15.1}"
 CERT_MANAGER_CHART_VERSION="${CERT_MANAGER_CHART_VERSION:-^1.21.0}"
@@ -169,6 +174,51 @@ invoke_aks "kubectl apply -f ingress-nginx.yaml" "$workdir/ingress-nginx.yaml"
 echo "Stripping appProtocol from the ingress Service (TCP health probes)..."
 invoke_aks "kubectl patch service ingress-nginx-controller -n ingress-nginx -p '{\"spec\":{\"ports\":[{\"port\":80,\"appProtocol\":null},{\"port\":443,\"appProtocol\":null}]}}' && kubectl get service ingress-nginx-controller -n ingress-nginx -o jsonpath='{.spec.ports}'"
 
+# Second public LoadBalancer Service fronting the SAME controller pods. It
+# gets its own public IP and DNS label (nw-voting), so each app keeps its own
+# hostname and certificate while host-based routing dispatches on the shared
+# controller. No appProtocol (TCP probes) — same rationale as above.
+cat > "$workdir/ingress-voting-lb.yaml" <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingress-nginx-controller-voting
+  namespace: ingress-nginx
+  labels:
+    app.kubernetes.io/name: ingress-nginx
+    app.kubernetes.io/instance: ingress-nginx
+    app.kubernetes.io/component: controller
+EOF
+if [[ -n "$VOTING_DNS_LABEL" ]]; then
+  cat >> "$workdir/ingress-voting-lb.yaml" <<EOF
+  annotations:
+    service.beta.kubernetes.io/azure-dns-label-name: ${VOTING_DNS_LABEL}
+EOF
+fi
+cat >> "$workdir/ingress-voting-lb.yaml" <<EOF
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Cluster
+  selector:
+    app.kubernetes.io/name: ingress-nginx
+    app.kubernetes.io/instance: ingress-nginx
+    app.kubernetes.io/component: controller
+  ports:
+    - name: http
+      port: 80
+      protocol: TCP
+      targetPort: http
+      nodePort: ${VOTING_HTTP_NODEPORT}
+    - name: https
+      port: 443
+      protocol: TCP
+      targetPort: https
+      nodePort: ${VOTING_HTTPS_NODEPORT}
+EOF
+
+echo "Applying voting-app ingress LoadBalancer (${VOTING_DNS_LABEL} on ${VOTING_HTTP_NODEPORT}/${VOTING_HTTPS_NODEPORT})..."
+invoke_aks "kubectl apply -f ingress-voting-lb.yaml" "$workdir/ingress-voting-lb.yaml"
+
 echo "Applying cert-manager CRDs ($CERT_MANAGER_CHART_VERSION)..."
 invoke_aks "kubectl apply --server-side --force-conflicts -f cert-manager-crds.yaml" "$workdir/cert-manager-crds.yaml"
 
@@ -181,21 +231,28 @@ invoke_aks "kubectl rollout status deployment/ingress-nginx-controller -n ingres
 echo "Applying Let's Encrypt ClusterIssuers..."
 invoke_aks "kubectl apply -f cluster-issuers.yaml" "$workdir/cluster-issuers.yaml"
 
-echo "Waiting for ingress-nginx public LoadBalancer IP..."
+echo "Waiting for both public LoadBalancer IPs (sample app + voting app)..."
 for attempt in $(seq 1 30); do
-  lb_ip="$(az aks command invoke \
+  result="$(az aks command invoke \
     --resource-group "$AKS_RESOURCE_GROUP" \
     --name "$AKS_CLUSTER_NAME" \
-    --command "kubectl get service ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}'" \
-    --output json | jq -r '.logs // empty' | tr -d '\r\n')"
-  if [[ "$lb_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "Public ingress LoadBalancer IP: $lb_ip"
-    exit 0
+    --command "kubectl get service ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}' && echo '|' && kubectl get service ingress-nginx-controller-voting -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}'" \
+    --output json)"
+  exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+  logs="$(printf '%s\n' "$result" | jq -r '.logs // empty' | tr -d '\r')"
+  if [[ "$exit_code" == "0" ]]; then
+    app_ip="$(printf '%s\n' "$logs" | head -n 1 | cut -d'|' -f1 | tr -d '[:space:]')"
+    voting_ip="$(printf '%s\n' "$logs" | head -n 1 | cut -d'|' -f2 | tr -d '[:space:]')"
+    if [[ "$app_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$voting_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      echo "Sample-app ingress LoadBalancer IP: $app_ip"
+      echo "Voting-app ingress LoadBalancer IP:  $voting_ip"
+      exit 0
+    fi
   fi
-  echo "Waiting for LoadBalancer IP (attempt $attempt/30; current: ${lb_ip:-pending})..."
+  echo "Waiting for LoadBalancer IPs (attempt $attempt/30; current: ${app_ip:-pending}/${voting_ip:-pending})..."
   sleep 10
 done
 
-echo "::error::Timed out waiting for ingress-nginx public LoadBalancer IP." >&2
-invoke_aks "kubectl describe service ingress-nginx-controller -n ingress-nginx"
+echo "::error::Timed out waiting for both ingress-nginx public LoadBalancer IPs." >&2
+invoke_aks "kubectl describe service ingress-nginx-controller -n ingress-nginx; kubectl describe service ingress-nginx-controller-voting -n ingress-nginx"
 exit 1

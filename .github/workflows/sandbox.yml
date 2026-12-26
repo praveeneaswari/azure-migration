@@ -300,41 +300,7 @@ jobs:
       - name: Destroy sandbox
         run: terraform -chdir=infra/terraform/root apply -input=false -auto-approve destroy-plan
 
-  destroy_after_three_hours:
-    if: always() && github.ref == 'refs/heads/main' && inputs.operation == 'deploy' && needs.apply.outputs.applied == 'true'
-    needs: apply
-    runs-on: ubuntu-latest
-    environment: sandbox-destroy
-    timeout-minutes: 235
-    env:
-      ARM_USE_OIDC: "true"
-      ARM_USE_AZUREAD: "true"
-      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      TF_IN_AUTOMATION: "true"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: 1.9.8
-      - name: Wait for three-hour sandbox window
-        run: sleep 10800
-      - uses: azure/login@v2
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Initialize Terraform
-        run: |
-          terraform -chdir=infra/terraform/root init -input=false \
-            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
-            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
-            -backend-config="container_name=tfstate" \
-            -backend-config="key=sandbox/landing-zone.tfstate" \
-            -backend-config="use_azuread_auth=true" \
-            -backend-config="use_oidc=true"
-      - name: Destroy sandbox
-        run: |
-          terraform -chdir=infra/terraform/root destroy -input=false -auto-approve \
-            -var-file=envs/sandbox.tfvars
+  # No sleep-and-destroy job here: expiry destruction is owned by
+  # sandbox-cleanup.yml, which reads `sandbox_expires_at` from Terraform state
+  # (72 hours). A timed destroy job could never outlive the six-hour
+  # hosted-runner limit for that window anyway.

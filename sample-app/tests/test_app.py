@@ -13,6 +13,14 @@ def client():
     return app.test_client()
 
 
+def test_index_returns_html():
+    c = client()
+    res = c.get("/")
+    assert res.status_code == 200
+    assert res.content_type.startswith("text/html")
+    assert b"sample-app" in res.data
+
+
 def test_healthz_returns_200():
     c = client()
     res = c.get("/healthz")

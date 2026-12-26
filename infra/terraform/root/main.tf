@@ -79,7 +79,9 @@ resource "time_static" "sandbox_deployed" {
 resource "time_offset" "sandbox_expires_at" {
   count        = var.environment == "sandbox" ? 1 : 0
   base_rfc3339 = time_static.sandbox_deployed[0].rfc3339
-  offset_hours = 3
+  # 72 hours: long enough to test a deployment interactively; the scheduled
+  # sandbox-cleanup workflow still destroys everything at expiry.
+  offset_hours = 72
 }
 
 # --- 1. Resource groups ---------------------------------------------------

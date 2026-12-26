@@ -2,11 +2,23 @@ data "azurerm_client_config" "current" {}
 data "azuread_client_config" "current" {}
 
 locals {
-  workflow_environments = {
-    sandbox_plan    = "repo:${var.github_repository}:environment:sandbox-plan"
-    sandbox         = "repo:${var.github_repository}:environment:sandbox"
-    sandbox_destroy = "repo:${var.github_repository}:environment:sandbox-destroy"
-  }
+  # GitHub issues an immutable `sub` claim embedding numeric owner/repo IDs
+  # for repositories created after 2026-07-15 (this repo: 2026-11-27):
+  #   repo:praveeneaswari@308933142/azure-migration@1473984600:environment:X
+  # The legacy name-only subject is registered as well, so the federated
+  # credential matches whichever claim form the runner presents — a FIC that
+  # never matches is simply unused.
+  github_repository_immutable = "praveeneaswari@308933142/azure-migration@1473984600"
+  workflow_environments = merge([
+    for key, env_name in {
+      sandbox_plan    = "sandbox-plan"
+      sandbox         = "sandbox"
+      sandbox_destroy = "sandbox-destroy"
+      } : {
+      "${key}_legacy"    = "repo:${var.github_repository}:environment:${env_name}"
+      "${key}_immutable" = "repo:${local.github_repository_immutable}:environment:${env_name}"
+    }
+  ]...)
   sandbox_name_prefix = "${var.sandbox_org}-sandbox"
   sandbox_resource_groups = {
     hub        = "rg-${local.sandbox_name_prefix}-hub"
@@ -101,7 +113,7 @@ resource "azuread_application_federated_identity_credential" "github" {
 
   application_id = azuread_application.github.id
   display_name   = "github-${each.key}"
-  description    = "GitHub Actions OIDC for the ${each.key} environment."
+  description    = "GitHub Actions OIDC subject: ${each.value}"
   audiences      = ["api://AzureADTokenExchange"]
   issuer         = "https://token.actions.githubusercontent.com"
   subject        = each.value
