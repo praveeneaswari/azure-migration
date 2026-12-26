@@ -69,7 +69,11 @@ spec:
               value: "TAG_PLACEHOLDER"
           resources:
             requests:
-              cpu: 100m
+              # CPU request kept at the floor: the 4-vCPU sandbox has no
+              # quota headroom, and `az aks command invoke` needs free
+              # requests to schedule its 200m helper pod (the cluster's
+              # only kubectl access).
+              cpu: 1m
               memory: 128Mi
             limits:
               cpu: 500m
