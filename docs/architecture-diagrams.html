@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Azure Sandbox — Architecture &amp; Pipeline Diagrams</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", Tahoma, sans-serif; background: #f4f6f8; color: #1f2328; margin: 0; padding: 26px; }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  h1 { font-size: 25px; margin: 0 0 4px; }
+  .sub { color: #57606a; margin: 0 0 18px; font-size: 13.5px; }
+  section.card { background: #fff; border: 1px solid #d0d7de; border-radius: 12px; padding: 20px 22px; margin-bottom: 22px; box-shadow: 0 1px 3px rgba(0,0,0,.05); }
+  h2 { font-size: 17px; margin: 0 0 16px; display: flex; align-items: center; gap: 9px; }
+  h2 .num { background: #0078d4; color: #fff; border-radius: 50%; width: 25px; height: 25px; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; flex-shrink: 0; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: #57606a; margin-bottom: 18px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+
+  /* boxes */
+  .box { border: 2px solid #d0d7de; border-radius: 10px; background: #fff; padding: 11px 13px; font-size: 12.5px; }
+  .box .t { font-weight: 600; font-size: 13px; margin-bottom: 5px; display: flex; align-items: center; gap: 6px; }
+  .box .meta { font-size: 11.5px; color: #57606a; font-family: Consolas, monospace; }
+  .box ul { margin: 5px 0 0; padding-left: 16px; font-size: 12px; line-height: 1.55; }
+  .box ul li { margin-bottom: 1px; }
+  code, .mono { font-family: Consolas, monospace; font-size: 11.5px; background: #eff2f5; padding: 1px 5px; border-radius: 4px; }
+
+  .c-gh { border-color: #24292f; }    .c-gh .t { color: #24292f; }    .bg-gh { background: #24292f; }
+  .c-azure { border-color: #0078d4; } .c-azure .t { color: #005ba1; } .bg-azure { background: #0078d4; }
+  .c-entra { border-color: #7b4fbd; } .c-entra .t { color: #6a3fa0; }
+  .c-k8s { border-color: #326ce5; }   .c-k8s .t { color: #2451b3; }
+  .c-argo { border-color: #ef7b4d; }  .c-argo .t { color: #c25a26; }
+  .c-app { border-color: #1a7f37; }   .c-app .t { color: #146c30; }
+  .c-vote { border-color: #8250df; }  .c-vote .t { color: #6e40c9; }
+  .c-traffic { border-color: #0969da; } .c-traffic .t { color: #0550ae; }
+  .tint { background: #f8fafc; }
+
+  /* layout helpers */
+  .row { display: flex; gap: 12px; align-items: stretch; justify-content: center; flex-wrap: wrap; }
+  .col { display: flex; flex-direction: column; gap: 9px; align-items: center; }
+  .arr { display: flex; align-items: center; justify-content: center; font-size: 22px; color: #0969da; font-weight: 700; align-self: center; }
+  .arr-lbl { font-size: 10.5px; font-weight: 600; color: #0969da; text-align: center; max-width: 130px; line-height: 1.25; }
+  .v { text-align: center; color: #0969da; font-size: 15px; line-height: 1.1; font-weight: 700; }
+  .v-lbl { font-size: 11px; color: #57606a; text-align: center; }
+  .grow { flex: 1 1 300px; }
+
+  .chip { display: inline-block; border-radius: 999px; padding: 3px 11px; font-size: 11.5px; background: #eef2f6; border: 1px solid #d0d7de; margin: 3px 4px 0 0; font-family: Consolas, monospace; }
+  .chip.gh { background: #24292f; color: #fff; border-color: #24292f; }
+  .chip.ok { background: #dafbe1; border-color: #aceebb; color: #1a7f37; font-weight: 600; }
+  .chip.warn { background: #fff8c5; border-color: #eed888; color: #7d4e00; }
+
+  /* cluster internals */
+  .cluster { border: 2px dashed #326ce5; border-radius: 12px; padding: 14px; background: #f7faff; }
+  .cluster > .ct { font-weight: 700; font-size: 13.5px; color: #2451b3; margin-bottom: 3px; }
+  .cluster > .cs { font-size: 11.5px; color: #57606a; margin-bottom: 10px; font-family: Consolas, monospace; }
+  .nsgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 10px; }
+  .ns { border: 1.5px solid #c9d4ea; background: #fff; border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+  .ns .nst { font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: #2451b3; margin-bottom: 4px; font-family: Consolas, monospace; }
+  .ns .meta { font-size: 11px; color: #57606a; font-family: Consolas, monospace; }
+  .node { border: 2px solid #326ce5; border-radius: 10px; background: #fff; padding: 10px 12px; font-size: 12px; flex: 1 1 300px; }
+  .node .nt { font-weight: 700; font-size: 12.5px; color: #2451b3; margin-bottom: 2px; }
+  .bar { height: 8px; background: #e7ecf3; border-radius: 99px; overflow: hidden; margin: 6px 0 3px; }
+  .bar > i { display: block; height: 100%; border-radius: 99px; }
+  .pct { font-size: 11px; color: #57606a; font-family: Consolas, monospace; }
+
+  /* pipeline flows */
+  .jobs { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; }
+  .job { flex: 1 1 330px; border: 2px solid #d0d7de; border-radius: 10px; overflow: hidden; background: #fff; }
+  .job .jh { background: #24292f; color: #fff; padding: 8px 12px; font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+  .job .jh .tag { font-size: 10.5px; background: rgba(255,255,255,.16); border-radius: 99px; padding: 2px 9px; font-weight: 500; }
+  .job .jb { padding: 12px; }
+  .flow { display: flex; flex-direction: column; gap: 5px; }
+  .step { display: flex; gap: 9px; align-items: flex-start; background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 8px; padding: 7px 10px; font-size: 12.5px; line-height: 1.4; }
+  .step .sn { background: #0078d4; color: #fff; border-radius: 50%; min-width: 18px; height: 18px; font-size: 10.5px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; margin-top: 1px; font-weight: 600; }
+  .step b { font-weight: 600; }
+  .result { margin-top: 12px; border: 1.5px dashed #1a7f37; background: #f0fff4; border-radius: 8px; padding: 9px 12px; font-size: 12.5px; color: #146c30; }
+  .result b { font-family: Consolas, monospace; font-size: 12px; }
+
+  .loop { border: 2px solid #ef7b4d; background: #fff8f4; border-radius: 10px; padding: 12px 14px; font-size: 12.5px; margin-top: 14px; }
+  .loop .lt { font-weight: 700; color: #c25a26; font-size: 13px; margin-bottom: 5px; display: flex; align-items: center; gap: 7px; }
+  .loop .chain { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; margin-top: 6px; }
+  .loop .node-chip { background: #fff; border: 1.5px solid #ef7b4d; border-radius: 7px; padding: 4px 9px; font-family: Consolas, monospace; font-size: 11.5px; }
+  .loop .la { color: #c25a26; font-weight: 700; }
+
+  /* runtime chains */
+  .chainbox { display: flex; flex-direction: column; gap: 8px; }
+  .hchain { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .hnode { border: 2px solid #d0d7de; border-radius: 8px; background: #fff; padding: 7px 10px; font-size: 12px; text-align: center; min-width: 96px; }
+  .hnode .hn { font-weight: 700; font-size: 12px; }
+  .hnode .hm { font-size: 10.5px; color: #57606a; font-family: Consolas, monospace; }
+  .harr { color: #0969da; font-weight: 700; font-size: 15px; text-align: center; line-height: 1.1; }
+  .harr .lbl { display: block; font-size: 9.5px; font-weight: 600; color: #57606a; }
+  .routes { display: flex; flex-direction: column; gap: 5px; margin-top: 7px; }
+  .route { display: flex; gap: 8px; align-items: center; font-size: 12px; background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 7px; padding: 5px 9px; }
+  .route .path { font-family: Consolas, monospace; font-weight: 700; color: #0550ae; min-width: 150px; }
+  .route .dest { color: #57606a; }
+
+  .note { font-size: 12px; color: #57606a; background: #f6f8fa; border-left: 3px solid #d0d7de; padding: 8px 12px; border-radius: 0 6px 6px 0; margin-top: 14px; line-height: 1.55; }
+  .note b { color: #1f2328; }
+  footer { color: #57606a; font-size: 11.5px; text-align: center; padding: 6px 0 18px; font-family: Consolas, monospace; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1>Azure Sandbox — Cluster Setup &amp; Deployment Pipelines</h1>
+  <p class="sub">Repo <b>praveeneaswari/azure-migration</b> (private, branch <b>main</b>) · Subscription <span class="mono">233b1170-5d00-410b-819b-ee768b1873e4</span> · Region <b>malaysiawest</b> · Built 2026-12-26</p>
+
+  <div class="legend">
+    <span><i class="dot" style="background:#24292f"></i> GitHub / CI</span>
+    <span><i class="dot" style="background:#0078d4"></i> Azure resources</span>
+    <span><i class="dot" style="background:#7b4fbd"></i> Microsoft Entra ID (OIDC)</span>
+    <span><i class="dot" style="background:#326ce5"></i> Kubernetes / AKS</span>
+    <span><i class="dot" style="background:#ef7b4d"></i> Argo CD (GitOps)</span>
+    <span><i class="dot" style="background:#1a7f37"></i> Sample app</span>
+    <span><i class="dot" style="background:#8250df"></i> Voting app</span>
+    <span><i class="dot" style="background:#0969da"></i> Public traffic</span>
+  </div>
+
+  <!-- ============================ 1. CLUSTER ============================ -->
+  <section class="card">
+    <h2><span class="num">1</span> Environment &amp; cluster setup (IaC → running cluster)</h2>
+
+    <div class="col" style="width:100%">
+
+      <div class="box c-gh" style="width:100%">
+        <div class="t"><span class="dot" style="background:#24292f"></span> GitHub repo — praveeneaswari/azure-migration</div>
+        <div>Five GitHub Actions workflows + Terraform + Kustomize manifests live in one repo; the repo is <b>private</b>, so Argo CD needs a token to read it.</div>
+        <div>
+          <span class="chip gh">aks-cicd.yml</span>
+          <span class="chip gh">argocd-app.yml</span>
+          <span class="chip gh">sandbox.yml</span>
+          <span class="chip gh">sandbox-cleanup.yml</span>
+          <span class="chip gh">appgw.yml</span>
+          <span class="chip">infra/terraform/</span>
+          <span class="chip">gitops/</span>
+          <span class="chip">sample-app/</span>
+        </div>
+      </div>
+
+      <div class="col" style="gap:3px">
+        <div class="arr" style="transform:rotate(90deg)">➜</div>
+        <div class="v-lbl"><b>OIDC federation</b> — no long-lived keys; GitHub exchanges an ID token for the SP</div>
+      </div>
+
+      <div class="row" style="width:100%">
+        <div class="box c-entra grow">
+          <div class="t">Microsoft Entra ID — service principal</div>
+          <div class="meta">client 1e6a19c1-afab-4b86-992e-2f44494f592b<br>object f7a8585e-530d-4734-95dc-3c982ca04ed2</div>
+          <ul>
+            <li>Federated credentials in <b>both</b> subject formats (6 FICs)</li>
+            <li>Role: <b>Azure Kubernetes Service RBAC Cluster Admin</b> (cluster scope)</li>
+            <li>Role: ACR push + RG Contributor (deployments)</li>
+          </ul>
+        </div>
+        <div class="box c-azure grow">
+          <div class="t">State &amp; registry</div>
+          <ul>
+            <li>Storage <span class="mono">sttfa260a5e0</span> (rg-tfstate-sandbox)<br><span class="mono">bootstrap/sandbox.tfstate</span> · <span class="mono">sandbox/landing-zone.tfstate</span> · <span class="mono">edge/appgw.tfstate</span></li>
+            <li>ACR <span class="mono">acrnwsandbox233b11</span> — sample-app images</li>
+            <li>Key Vault <span class="mono">kv-nw-sandbox-233b11</span> — pipeline secrets (<span class="mono">argocd-repo-token</span>) + Let's Encrypt TLS PFX (<span class="mono">tls-nw-staging-app</span> / <span class="mono">tls-nw-voting</span>)</li>
+          </ul>
+        </div>
+        <div class="box c-azure grow">
+          <div class="t">Network</div>
+          <ul>
+            <li>Hub ↔ spoke VNet, spoke RG <span class="mono">rg-nw-sandbox-spoke</span></li>
+            <li>AKS API server = <b>private only</b> (System private DNS zone)</li>
+            <li>2 public DNS labels on the two <b>App Gateway WAF v2</b> frontends — the ingress LBs are <b>internal</b> (3 public-IP quota: AKS SNAT + 2 gateways)</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="col" style="gap:3px">
+        <div class="arr" style="transform:rotate(90deg)">➜</div>
+        <div class="v-lbl"><b>terraform apply</b> (root module) — 63 resources</div>
+      </div>
+
+      <div class="cluster" style="width:100%">
+        <div class="ct">☸ AKS cluster — aks-nw-sandbox</div>
+        <div class="cs">private API server · Azure RBAC for Kubernetes · kubectl ONLY via `az aks command invoke` (helper pod = 200m CPU) · quota standardDSv5Family 4/4</div>
+
+        <div class="row" style="margin-bottom:10px">
+          <div class="node">
+            <div class="nt">System node pool — D2s_v5 ×1</div>
+            <div class="pct">aks-system-…vmss000000 · requests 1885m / 1900m</div>
+            <div class="bar"><i style="width:99%;background:#cf222e"></i></div>
+            <div class="pct">99% — Container Insights (ama-*) ≈726m + Gatekeeper 300m + core addons</div>
+          </div>
+          <div class="node">
+            <div class="nt">User node pool — D2s_v5 ×1</div>
+            <div class="pct">aks-user01-…vmss000000 · requests 1458m / 1900m</div>
+            <div class="bar"><i style="width:76%;background:#1a7f37"></i></div>
+            <div class="pct">76% — 442m headroom reserved for runCommand helper pods</div>
+          </div>
+        </div>
+
+        <div class="nsgrid">
+          <div class="ns">
+            <div class="nst">namespace: app</div>
+            <div><b>sample-app</b> ×2 replicas (port 8080)</div>
+            <div class="meta">TLS: sample-app-tls ✓ Ready</div>
+          </div>
+          <div class="ns">
+            <div class="nst">namespace: voting</div>
+            <div>redis · db (postgres) · vote · result · worker</div>
+            <div class="meta">TLS: voting-tls ✓ Ready · PSA baseline</div>
+          </div>
+          <div class="ns">
+            <div class="nst">namespace: argocd</div>
+            <div>server · repo-server · appset · dex · redis · notifications</div>
+            <div class="meta">TLS: argocd-tls ✓ Ready · v3.6.7</div>
+          </div>
+          <div class="ns">
+            <div class="nst">cluster services</div>
+            <div>ingress-nginx 4.15.1 (<b>2</b> LB controllers) · cert-manager ^1.21 (letsencrypt-prod) · Gatekeeper · Container Insights</div>
+            <div class="meta">bootstrapped by scripts/bootstrap-aks-ingress.sh</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col" style="gap:3px">
+        <div class="arr" style="transform:rotate(90deg)">➜</div>
+        <div class="v-lbl"><b>Edge layer — 2× Application Gateway WAF_v2</b> (<span class="mono">infra/terraform/appgw</span>, separate state) → internal ingress LBs</div>
+      </div>
+
+      <div class="row" style="width:100%">
+        <div class="box c-traffic grow" style="text-align:center">
+          <div class="t" style="justify-content:center">App Gateway WAF v2 — agw-nw-sandbox-staging</div>
+          <div class="meta">DNS label: <b>nw-staging-app</b> · LE TLS from Key Vault · OWASP 3.2 <b>Prevention</b></div>
+          <div style="margin-top:5px">serves <b>sample-app</b> and the <b>Argo CD UI</b> · 80 → 443 redirect</div>
+        </div>
+        <div class="box c-traffic grow" style="text-align:center">
+          <div class="t" style="justify-content:center">App Gateway WAF v2 — agw-nw-sandbox-voting</div>
+          <div class="meta">DNS label: <b>nw-voting</b> · LE TLS from Key Vault · OWASP 3.2 <b>Prevention</b></div>
+          <div style="margin-top:5px">serves the <b>voting app</b> (vote + results) · 80 → 443 redirect</div>
+        </div>
+      </div>
+
+      <div class="arr" style="transform:rotate(90deg)">➜</div>
+
+      <div class="row" style="width:100%">
+        <div class="box grow" style="text-align:center;border-style:dashed">
+          <div class="t" style="justify-content:center">Load Balancer #1 — ingress-nginx-controller</div>
+          <div class="meta"><b>internal</b> (private IP injected into the edge stack at deploy) · no public IP</div>
+          <div style="margin-top:5px">backend of gateway #1 · Host header = <b>nw-staging-app…</b></div>
+        </div>
+        <div class="box grow" style="text-align:center;border-style:dashed">
+          <div class="t" style="justify-content:center">Load Balancer #2 — ingress-nginx-controller-voting</div>
+          <div class="meta"><b>internal</b> (private IP injected into the edge stack at deploy) · no public IP</div>
+          <div style="margin-top:5px">backend of gateway #2 · Host header = <b>nw-voting…</b></div>
+        </div>
+      </div>
+
+      <div class="arr" style="transform:rotate(90deg)">➜</div>
+
+      <div class="row" style="width:100%">
+        <div class="box tint grow" style="text-align:center; border-style:dashed">
+          <div class="meta" style="font-size:12.5px">🌐 <b>https://nw-staging-app.malaysiawest.cloudapp.azure.com/</b> &nbsp;·&nbsp; <b>/argocd/</b></div>
+        </div>
+        <div class="box tint grow" style="text-align:center; border-style:dashed">
+          <div class="meta" style="font-size:12.5px">🗳 <b>https://nw-voting.malaysiawest.cloudapp.azure.com/</b> &nbsp;·&nbsp; <b>/results</b></div>
+        </div>
+      </div>
+
+    </div>
+
+    <div class="note"><b>Self-destruct:</b> <span class="mono">sandbox-cleanup.yml</span> runs on a cron (every 5 min, throttled to hourly checks) and destroys the whole stack at <span class="mono">sandbox_expires_at</span> set in Terraform state (72h window, <span class="mono">offset_hours = 72</span>, refreshed on every apply). Manual destroy: <span class="mono">gh workflow run "Sandbox lifecycle" --ref main -f operation=destroy</span> — destroy the <b>edge stack first</b> (<span class="mono">appgw.yml</span>), then the root stack.</div>
+  </section>
+
+  <!-- ============================ 2. PIPELINE 1 ============================ -->
+  <section class="card">
+    <h2><span class="num">2</span> Pipeline 1 — AKS CI/CD <span style="font-weight:400;color:#57606a">(sample-app)</span></h2>
+    <div class="row" style="justify-content:flex-start; margin-bottom:14px">
+      <span class="chip">trigger: push touching <b>sample-app/**</b></span>
+      <span class="chip">environment: sandbox</span>
+      <span class="chip">file: .github/workflows/aks-cicd.yml</span>
+      <span class="chip ok">last run 51901873851 ✓</span>
+    </div>
+
+    <div class="jobs">
+      <div class="job">
+        <div class="jh">Job A — Test and scan image <span class="tag">build gate</span></div>
+        <div class="jb">
+          <div class="flow">
+            <div class="step"><span class="sn">1</span><div><b>Checkout</b> <code>actions/checkout@v4</code> + setup Python</div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">2</span><div><b>Run tests</b> — <code>pytest</code> (8/8 incl. animated-UI checks)</div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">3</span><div><b>Build release image</b> from <code>sample-app/Dockerfile</code></div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">4</span><div><b>Scan release image</b> — Trivy, fails on HIGH/CRITICAL</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arr">➜</div>
+
+      <div class="job">
+        <div class="jh">Job B — Deploy to AKS staging <span class="tag">needs Job A</span></div>
+        <div class="jb">
+          <div class="flow">
+            <div class="step"><span class="sn">1</span><div><b>azure/login@v2</b> — OIDC as the GitHub SP</div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">2</span><div>Resolve ACR <code>acrnwsandbox233b11</code> + docker login; <b>push image</b>, resolve immutable <b>digest</b></div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">3</span><div><b>Render manifest</b> — <code>kustomize</code> over <code>sample-app/k8s/sandbox.yaml</code>, substitutes <code>TAG_PLACEHOLDER</code> → digest</div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">4</span><div><b>Apply through the private-cluster command API</b> — <code>az aks command invoke … kubectl apply</code> (the only kubectl path; retries transient failures)</div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">5</span><div><b>Verify rollout</b> (2/2 pods) → <b>wait for ingress IP + TLS secret</b> <code>sample-app-tls</code> → <b>verify public HTTPS</b> <code>/</code> <code>/healthz</code> <code>/readyz</code></div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">6</span><div><b>Add deployment summary</b> · on failure: <b>roll back</b> to previous revision</div></div>
+          </div>
+          <div class="result">✅ Live at <b>https://nw-staging-app.malaysiawest.cloudapp.azure.com/</b> — animated UI, 2 replicas, TLS from Let's Encrypt</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="note"><b>Same source, two consumers:</b> <span class="mono">sandbox.yml</span> (lifecycle deploy) renders the identical <span class="mono">sample-app/k8s/sandbox.yaml</span>, so a fresh rebuild and a code push converge on the same manifest. All CPU requests are floored to <b>1m</b> so the runCommand helper pod (200m) can always schedule.</div>
+  </section>
+
+  <!-- ============================ 3. PIPELINE 2 ============================ -->
+  <section class="card">
+    <h2><span class="num">3</span> Pipeline 2 — Argo CD GitOps <span style="font-weight:400;color:#57606a">(voting app)</span></h2>
+    <div class="row" style="justify-content:flex-start; margin-bottom:14px">
+      <span class="chip">trigger: push touching <b>gitops/**</b> or manual dispatch</span>
+      <span class="chip">environment: sandbox</span>
+      <span class="chip">file: .github/workflows/argocd-app.yml</span>
+      <span class="chip ok">last run 51902203085 ✓</span>
+    </div>
+
+    <div class="jobs">
+      <div class="job">
+        <div class="jh">Job A — Validate GitOps manifests <span class="tag">fast fail</span></div>
+        <div class="jb">
+          <div class="flow">
+            <div class="step"><span class="sn">1</span><div><b>Checkout</b> the repo</div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">2</span><div><b>Render Kustomize overlay</b> — <code>kubectl kustomize gitops/voting-app</code> (13 resources)</div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">3</span><div><b>YAML syntax check</b> on every file + <code>bash -n</code> on all workflow run blocks</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arr">➜</div>
+
+      <div class="job">
+        <div class="jh">Job B — Install Argo CD and sync voting app <span class="tag">needs Job A</span></div>
+        <div class="jb">
+          <div class="flow">
+            <div class="step"><span class="sn">1</span><div><b>azure/login@v2</b> → <b>install pinned Argo CD v3.6.7</b>: create namespace + <code>kubectl apply -n argocd --server-side</code> (manifest has no namespace metadata; CRDs &gt;262KB)</div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">2</span><div><b>Wait for control plane</b> — server, repo-server rollouts + CRDs Established</div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">3</span><div><b>Serve the UI under /argocd</b> — patch <code>argocd-cmd-params-cm</code> (server.insecure, rootpath) + restart → apply <code>gitops/argocd/ui-ingress.yaml</code> (TLS <code>argocd-tls</code>)</div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">4</span><div><b>Register private repository credentials</b> — secret from <code>ARGOCD_GITHUB_TOKEN</code></div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">5</span><div><b>Apply the Application CR</b> <code>gitops/argocd/application.yaml</code> → path <code>gitops/voting-app</code>, revision <code>main</code></div></div>
+            <div class="v">↓</div>
+            <div class="step"><span class="sn">6</span><div><b>Wait for Synced + Healthy</b> (polls ≤40×15s, retries transient invoke errors) → <b>wait for ingress + voting-tls</b> → <b>verify public endpoints</b> → summary</div></div>
+          </div>
+          <div class="result">✅ Argo UI at <b>https://nw-staging-app.malaysiawest.cloudapp.azure.com/argocd/</b> (admin / 6Tf6S7SwP8P-cXTA) · Application <b>Synced Healthy</b>, 5/5 pods</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="loop">
+      <div class="lt">♻ Continuous reconciliation — what happens after the pipeline (no run needed)</div>
+      Argo CD's repo-server re-reads the repo on its own; any commit under <span class="mono">gitops/voting-app</span> is detected and applied automatically:
+      <div class="chain">
+        <span class="node-chip">git push (gitops/)</span><span class="la">→</span>
+        <span class="node-chip">GitHub repo main</span><span class="la">⇄ (~3 min poll)</span>
+        <span class="node-chip">argocd-repo-server</span><span class="la">→ diff →</span>
+        <span class="node-chip">auto-sync + prune + selfHeal</span><span class="la">→</span>
+        <span class="node-chip">namespace: voting</span>
+      </div>
+      <div style="margin-top:7px;font-size:12px;color:#57606a">Try it: scale a deployment by hand in the cluster and Argo reverts it (self-heal); delete a manifest file and push (prune removes it from the cluster); edit a replica count in git and it lands within ~3 minutes.</div>
+    </div>
+  </section>
+
+  <!-- ============================ 4. RUNTIME FLOW ============================ -->
+  <section class="card">
+    <h2><span class="num">4</span> Runtime request &amp; data flow (both apps)</h2>
+
+    <div class="box c-app" style="margin-bottom:14px">
+      <div class="t">Sample app path — hostname nw-staging-app (App GW WAF #1 → internal LB #1)</div>
+      <div class="hchain">
+        <div class="hnode"><div class="hn">🌐 Browser</div><div class="hm">HTTPS</div></div>
+        <div class="harr">→<span class="lbl">TLS (LE)</span></div>
+        <div class="hnode" style="border-color:#0969da"><div class="hn">App GW WAF v2 #1</div><div class="hm">OWASP 3.2 · Prevention</div></div>
+        <div class="harr">→<span class="lbl">443 + Host</span></div>
+        <div class="hnode"><div class="hn">internal LB #1</div><div class="hm">private IP</div></div>
+        <div class="harr">→<span class="lbl">443</span></div>
+        <div class="hnode"><div class="hn">ingress-nginx</div><div class="hm">controller</div></div>
+        <div class="harr">→<span class="lbl">route by path</span></div>
+        <div class="hnode" style="border-color:#1a7f37"><div class="hn">sample-app ×2</div><div class="hm">ns: app</div></div>
+      </div>
+      <div class="routes">
+        <div class="route"><span class="path">/  /healthz  /readyz</span><span class="dest">→ sample-app (Flask, animated UI)</span></div>
+        <div class="route"><span class="path">/argocd/*</span><span class="dest">→ argocd-server :80 (ns argocd, rootpath /argocd)</span></div>
+      </div>
+    </div>
+
+    <div class="box c-vote">
+      <div class="t">Voting app path — hostname nw-voting (App GW WAF #2 → internal LB #2)</div>
+      <div class="hchain">
+        <div class="hnode"><div class="hn">🌐 Browser</div><div class="hm">HTTPS</div></div>
+        <div class="harr">→<span class="lbl">TLS (LE)</span></div>
+        <div class="hnode" style="border-color:#0969da"><div class="hn">App GW WAF v2 #2</div><div class="hm">OWASP 3.2 · Prevention</div></div>
+        <div class="harr">→<span class="lbl">443 + Host</span></div>
+        <div class="hnode"><div class="hn">internal LB #2</div><div class="hm">private IP</div></div>
+        <div class="harr">→<span class="lbl">443</span></div>
+        <div class="hnode"><div class="hn">ingress-nginx</div><div class="hm">controller-voting</div></div>
+        <div class="harr">→<span class="lbl">two ingresses</span></div>
+        <div class="hnode" style="border-color:#8250df"><div class="hn">vote / result</div><div class="hm">ns: voting</div></div>
+      </div>
+      <div class="routes">
+        <div class="route"><span class="path">/</span><span class="dest">→ <b>vote</b> (Flask ballot — Cats vs Dogs)</span></div>
+        <div class="route"><span class="path">/results</span><span class="dest">→ ingress <b>voting-results</b> rewrites <code>/results → /</code> → <b>result</b> (live chart)</span></div>
+        <div class="route"><span class="path">/stylesheets /socket.io* /angular.min.js /app.js</span><span class="dest">→ <b>result</b> (the chart page hard-codes absolute asset paths)</span></div>
+      </div>
+
+      <div style="margin-top:12px;font-weight:700;font-size:12.5px;color:#6e40c9">Vote data path (all inside the cluster):</div>
+      <div class="hchain" style="margin-top:6px">
+        <div class="hnode" style="border-color:#8250df"><div class="hn">vote</div><div class="hm">POST /</div></div>
+        <div class="harr">→<span class="lbl">RPUSH votes</span></div>
+        <div class="hnode" style="border-color:#8250df"><div class="hn">redis</div><div class="hm">7-alpine</div></div>
+        <div class="harr">⇄<span class="lbl">pop</span></div>
+        <div class="hnode" style="border-color:#8250df"><div class="hn">worker</div><div class="hm">tally</div></div>
+        <div class="harr">→<span class="lbl">UPSERT</span></div>
+        <div class="hnode" style="border-color:#8250df"><div class="hn">db</div><div class="hm">postgres 15</div></div>
+        <div class="harr">→<span class="lbl">poll</span></div>
+        <div class="hnode" style="border-color:#8250df"><div class="hn">result</div><div class="hm">socket.io</div></div>
+        <div class="harr">→<span class="lbl">scores event</span></div>
+        <div class="hnode"><div class="hn">📊 /results</div><div class="hm">live % chart</div></div>
+      </div>
+      <div class="meta" style="margin-top:7px;font-size:11.5px;color:#57606a;font-family:Consolas,monospace">verified: vote POST → Postgres tally <b>a | 2</b> · socket.io polling 200 · all assets 200</div>
+    </div>
+
+    <div class="note"><b>Why two App Gateways:</b> a gateway has exactly one frontend public IP and a DNS label is unique per region, so two hostnames need two gateways — each keeps its own Let's Encrypt certificate (both DNS labels verified resolving) and its own WAF policy (OWASP 3.2, Prevention: XSS/SQLi probes → 403, real votes → 200). <b>Why the LBs are internal:</b> the subscription allows only <b>3 public IPs per region</b> (AKS outbound SNAT + the two gateway frontends = 3/3), so the gateways are the only public entry and the backend IPs are injected into the edge stack at deploy time. <b>Why requests = 1m:</b> the subscription's <span class="mono">standardDSv5Family</span> quota is 4/4 — no node can ever be added — so CPU requests must leave headroom for the <span class="mono">az aks command invoke</span> helper pod, which is the cluster's only kubectl access.</div>
+  </section>
+
+  <footer>Generated 2026-12-27 · docs/architecture-diagrams.html · source of truth: .github/workflows/, gitops/, sample-app/k8s/, infra/terraform/</footer>
+
+</div>
+</body>
+</html>
