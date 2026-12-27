@@ -284,7 +284,11 @@ resource "azurerm_role_assignment" "kv_secrets_user" {
 # listeners/rules) and Network Contributor on its subnet (backend pools).
 
 resource "azurerm_role_assignment" "agic_appgw_contributor" {
-  count = var.deploy_agic && var.appgw_id != null ? 1 : 0
+  # Nested conditional rather than `&&`: on a fresh apply the gateway id is
+  # unknown until apply, and `false && unknown` evaluates to unknown, which
+  # makes count undeterminable at plan time. The outer condition is a known
+  # bool, so Terraform picks a branch without touching the unknown operand.
+  count = var.deploy_agic ? (var.appgw_id != null ? 1 : 0) : 0
 
   scope                            = var.appgw_id
   role_definition_name             = "Contributor"
@@ -293,7 +297,8 @@ resource "azurerm_role_assignment" "agic_appgw_contributor" {
 }
 
 resource "azurerm_role_assignment" "agic_subnet_network_contributor" {
-  count = var.deploy_agic && var.appgw_subnet_id != null ? 1 : 0
+  # same plan-time count rule as agic_appgw_contributor above
+  count = var.deploy_agic ? (var.appgw_subnet_id != null ? 1 : 0) : 0
 
   scope                            = var.appgw_subnet_id
   role_definition_name             = "Network Contributor"
