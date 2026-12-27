@@ -3,9 +3,13 @@
 # frontend (docs/02 §7): internet terminates here, never on a workload.
 # The public DNS record (modules/dns) points at this gateway's static IP.
 #
-# TLS: self-signed cert created in a module-owned Key Vault (RBAC), read by
-# the gateway via a user-assigned identity — swap in a CA-signed cert by
-# replacing the KV certificate (docs/02 §7).
+# TLS — two modes, both read by the gateway through a user-assigned identity:
+#   tls_secret_id = ""   (default) self-signed cert in a module-owned KV
+#   tls_secret_id set    an existing KV secret holding a base64-encoded,
+#                        password-less PFX (e.g. Let's Encrypt, exported from
+#                        cert-manager) together with its key_vault_id.
+# The public DNS label (dns_label) lives on the gateway's own public IP, so
+# the FQDN follows the gateway instead of the ingress Load Balancer.
 #
 # Routing ownership:
 #   manage_routing = true  (default) platform-owned listeners/rules:
@@ -87,6 +91,53 @@ variable "probe_protocol" {
   default = "Http"
 }
 
+variable "probe_path" {
+  type        = string
+  default     = "/healthz"
+  description = "Health probe path on the backend (voting app probes /, sample app /healthz)."
+}
+
+variable "backend_host_name" {
+  type        = string
+  default     = ""
+  description = "Host header override sent to the backend (the ingress virtual host). Empty = no override."
+}
+
+variable "dns_label" {
+  type        = string
+  default     = ""
+  description = "Azure DNS label on the gateway public IP -> <label>.<region>.cloudapp.azure.com. Empty = no label."
+}
+
+variable "tls_secret_id" {
+  type        = string
+  default     = ""
+  description = "Resource id of the Key Vault secret holding a base64-encoded, password-less PFX (ARM id or secret name). Empty = module-owned self-signed cert."
+}
+
+variable "key_vault_id" {
+  type        = string
+  default     = ""
+  description = "Id of the Key Vault that holds tls_secret_id. Required when tls_secret_id is set."
+}
+
+locals {
+  use_external_tls = var.tls_secret_id != ""
+  # whichever vault holds the cert the gateway must read
+  tls_kv_id = local.use_external_tls ? var.key_vault_id : try(azurerm_key_vault.tls[0].id, "")
+
+  # azurerm wants the KEY VAULT DATA-PLANE URI (https://<vault>.vault.azure.net/
+  # secrets/<name>[/<version>]), not an ARM resource id — passing the ARM id
+  # fails with "expected 2 or 3 path segments". Deliberately VERSIONLESS: the
+  # Let's Encrypt certs rotate every ~60 days, so a pinned version would leave
+  # the gateway serving an expired certificate after renewal.
+  external_secret_uri = local.use_external_tls ? "https://${basename(var.key_vault_id)}.vault.azure.net/secrets/${basename(var.tls_secret_id)}" : ""
+  ssl_secret_id       = local.use_external_tls ? local.external_secret_uri : try(azurerm_key_vault_certificate.tls[0].secret_id, "")
+
+  # probe/host precedence: explicit probe host > backend host header > listener hostname
+  effective_probe_host = var.probe_host != "" ? var.probe_host : (var.backend_host_name != "" ? var.backend_host_name : var.hostname)
+}
+
 variable "manage_routing" {
   type        = bool
   default     = true
@@ -104,14 +155,19 @@ resource "azurerm_public_ip" "gw" {
   allocation_method   = "Static"
   sku                 = "Standard"
   zones               = ["1", "2", "3"] # zone-redundant edge
-  tags                = var.tags
+  # the public hostname follows this address (moved here from the ingress LB)
+  domain_name_label = var.dns_label != "" ? var.dns_label : null
+  tags              = var.tags
 }
 
-# --- TLS stack (module-owned KV) --------------------------------------------
+# --- TLS stack ----------------------------------------------------------------
 # Always created even when AGIC owns the routing: it is ~free, and the cert
 # is ready the day the platform rules take the gateway back.
+# Skipped entirely when an external cert (tls_secret_id) is supplied.
 
 resource "azurerm_key_vault" "tls" {
+  count = local.use_external_tls ? 0 : 1
+
   name                       = "kv-${var.name_prefix}-appgw" # 3-24 alnum
   location                   = var.location
   resource_group_name        = var.rg_name
@@ -132,8 +188,10 @@ resource "azurerm_user_assigned_identity" "tls" {
 }
 
 resource "azurerm_key_vault_certificate" "tls" {
+  count = local.use_external_tls ? 0 : 1
+
   name         = "appgw-tls"
-  key_vault_id = azurerm_key_vault.tls.id
+  key_vault_id = azurerm_key_vault.tls[0].id
 
   certificate_policy {
     issuer_parameters {
@@ -175,25 +233,56 @@ resource "azurerm_key_vault_certificate" "tls" {
 # role or azurerm_key_vault_certificate fails on an RBAC-enabled vault.
 # (allow ~1 min for AAD propagation before the first cert create succeeds)
 resource "azurerm_role_assignment" "kv_certificates_officer" {
-  scope                = azurerm_key_vault.tls.id
+  count = local.use_external_tls ? 0 : 1
+
+  scope                = azurerm_key_vault.tls[0].id
   role_definition_name = "Key Vault Certificates Officer"
   principal_id         = data.azurerm_client_config.current.object_id
 }
 
 resource "time_sleep" "kv_certificates_officer" {
+  count = local.use_external_tls ? 0 : 1
+
   create_duration = "60s"
   triggers = {
-    role_assignment_id = azurerm_role_assignment.kv_certificates_officer.id
+    role_assignment_id = azurerm_role_assignment.kv_certificates_officer[0].id
   }
 }
 
 # App Gateway reads the cert secret at gateway-create time — this role must
-# exist BEFORE the gateway resource (explicit depends_on below).
+# exist BEFORE the gateway resource (explicit depends_on below). Scope follows
+# whichever vault holds the certificate (module-owned or external).
 resource "azurerm_role_assignment" "kv_secrets_user" {
-  scope                = azurerm_key_vault.tls.id
+  scope                = local.tls_kv_id
   role_definition_name = "Key Vault Secrets User"
   principal_id         = azurerm_user_assigned_identity.tls.principal_id
   principal_type       = "ServicePrincipal"
+}
+
+# --- WAF policy ----------------------------------------------------------------
+# Azure retired the gateway-embedded `waf_configuration`
+# (ApplicationGatewayWafConfigurationDeprecated): the OWASP CRS rules now live
+# in a standalone policy associated by id. One module-owned policy per gateway
+# (policies are free — only the WAF_v2 capacity units cost money), same
+# settings the inline block used: Prevention mode, OWASP 3.2, body inspection.
+
+resource "azurerm_web_application_firewall_policy" "waf" {
+  name                = "waf-${var.name_prefix}"
+  location            = var.location
+  resource_group_name = var.rg_name
+  tags                = var.tags
+
+  policy_settings {
+    enabled = true
+    mode    = "Prevention"
+  }
+
+  managed_rules {
+    managed_rule_set {
+      type    = "OWASP"
+      version = "3.2"
+    }
+  }
 }
 
 # --- The gateway --------------------------------------------------------------
@@ -228,16 +317,10 @@ resource "azurerm_application_gateway" "gw" {
     public_ip_address_id = azurerm_public_ip.gw.id
   }
 
-  # Inline WAF policy (OWASP CRS, Prevention mode) — no separate policy cost
-  waf_configuration {
-    enabled                  = true
-    firewall_mode            = "Prevention"
-    rule_set_type            = "OWASP"
-    rule_set_version         = "3.2"
-    request_body_check       = true
-    max_request_body_size_kb = 128
-    file_upload_limit_mb     = 100
-  }
+  # WAF policy (see below) — Azure retired inline `waf_configuration`
+  # (ApplicationGatewayWafConfigurationDeprecated), so the OWASP/CRS rules
+  # live in a standalone policy attached by id.
+  firewall_policy_id = azurerm_web_application_firewall_policy.waf.id
 
   http2_enabled = true
 
@@ -254,7 +337,7 @@ resource "azurerm_application_gateway" "gw" {
     for_each = var.manage_routing ? [1] : []
     content {
       name                = "tls"
-      key_vault_secret_id = azurerm_key_vault_certificate.tls.secret_id
+      key_vault_secret_id = local.ssl_secret_id
     }
   }
 
@@ -262,8 +345,8 @@ resource "azurerm_application_gateway" "gw" {
     for_each = var.manage_routing ? [1] : []
     content {
       name     = "health"
-      host     = var.probe_host != "" ? var.probe_host : var.hostname
-      path     = "/healthz"
+      host     = local.effective_probe_host
+      path     = var.probe_path
       protocol = var.probe_protocol
       interval = 30
       timeout  = 30
@@ -288,9 +371,12 @@ resource "azurerm_application_gateway" "gw" {
       port                                = var.backend_port
       protocol                            = var.backend_protocol
       pick_host_name_from_backend_address = var.pick_host_name_from_backend_address
-      cookie_based_affinity               = "Disabled"
-      request_timeout                     = 30
-      probe_name                          = "health"
+      # route by the public hostname even though the backend address is an IP
+      # (the ingress Load Balancer serves both apps behind one address family)
+      host_name             = var.backend_host_name != "" ? var.backend_host_name : null
+      cookie_based_affinity = "Disabled"
+      request_timeout       = 30
+      probe_name            = "health"
     }
   }
 
@@ -376,4 +462,12 @@ output "public_ip_id" {
 
 output "hostname" {
   value = var.hostname
+}
+
+output "fqdn" {
+  value = var.dns_label != "" ? "${var.dns_label}.${var.location}.cloudapp.azure.com" : null
+}
+
+output "identity_principal_id" {
+  value = azurerm_user_assigned_identity.tls.principal_id
 }

@@ -233,9 +233,9 @@ resource "azurerm_kubernetes_cluster_node_pool" "user" {
   max_count             = var.sandbox ? null : 10
   # D2s_v5 sandbox nodes take Managed OS disks; the larger non-sandbox VMs
   # have enough temp storage for Ephemeral.
-  os_disk_size_gb       = var.sandbox ? 64 : 128
-  os_disk_type          = var.sandbox ? "Managed" : "Ephemeral"
-  tags                  = var.tags
+  os_disk_size_gb = var.sandbox ? 64 : 128
+  os_disk_type    = var.sandbox ? "Managed" : "Ephemeral"
+  tags            = var.tags
 
   # Match the AKS defaults so refresh doesn't produce perpetual drift
   # (same block as the system pool above).

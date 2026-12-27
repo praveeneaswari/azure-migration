@@ -70,6 +70,44 @@ jobs:
             echo "Sandbox expires at $expires_at."
           fi
 
+      # Edge layer first: the two WAF gateways live in the root-managed appgw
+      # subnet, so the landing zone cannot be destroyed while they exist.
+      - name: Initialize edge Terraform
+        if: steps.expiration.outputs.expired == 'true'
+        run: |
+          terraform -chdir=infra/terraform/appgw init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=edge/appgw.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+
+      # backend.auto.tfvars is injected by the edge pipeline on deploy; a
+      # destroy plan still needs the variable to exist (validation requires an
+      # entry per gateway), and the addresses are irrelevant when tearing down.
+      - name: Placeholder edge backend addresses
+        if: steps.expiration.outputs.expired == 'true'
+        run: |
+          cat > infra/terraform/appgw/backend.auto.tfvars <<'EOF'
+          backend_ips = {
+            staging = "0.0.0.0"
+            voting  = "0.0.0.0"
+          }
+          EOF
+
+      - name: Plan edge destruction
+        if: steps.expiration.outputs.expired == 'true'
+        run: |
+          terraform -chdir=infra/terraform/appgw plan -destroy -input=false \
+            -var-file=envs/sandbox.tfvars \
+            -out=destroy-edge-plan
+          terraform -chdir=infra/terraform/appgw show -no-color destroy-edge-plan
+
+      - name: Destroy App Gateway edge
+        if: steps.expiration.outputs.expired == 'true'
+        run: terraform -chdir=infra/terraform/appgw apply -input=false -auto-approve destroy-edge-plan
+
       - name: Plan sandbox destruction
         if: steps.expiration.outputs.expired == 'true'
         run: |

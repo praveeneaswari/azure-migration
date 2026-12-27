@@ -1,0 +1,235 @@
+name: App Gateway WAF edge
+
+# Rolls the WAF layer in front of both public apps. Chained after the Argo CD
+# pipeline so the two never race: the edge stack owns the public DNS labels,
+# which only move once the apps (and their TLS certs) are healthy.
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Argo CD GitOps"]
+    types: [completed]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: appgw-edge
+  cancel-in-progress: false
+
+jobs:
+  edge:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    environment: sandbox
+    timeout-minutes: 60
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Export TLS certificates to Key Vault
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The gateways terminate TLS with these Let's Encrypt certs, so they
+          # must be in Key Vault (base64 PFX) before the edge stack applies.
+          # Requiring all: this workflow only runs after both apps are healthy.
+          bash scripts/export-tls-to-keyvault.sh --require-all
+
+      - name: Resolve internal backend addresses
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The ingress Load Balancers are INTERNAL (the subscription allows
+          # only 3 public IPs per region: AKS outbound + the two gateway
+          # frontends). Their private IPs are allocated per deployment, so
+          # they are looked up here and handed to Terraform through
+          # backend.auto.tfvars, which Terraform auto-loads.
+          is_private() {
+            case "$1" in
+              10.*|192.168.*) return 0 ;;
+              172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          staging_ip=""
+          voting_ip=""
+          for attempt in $(seq 1 30); do
+            if result="$(az aks command invoke \
+              --resource-group rg-nw-sandbox-spoke \
+              --name aks-nw-sandbox \
+              --command "kubectl get svc ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}' && echo '|' && kubectl get svc ingress-nginx-controller-voting -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}'" \
+              --output json 2>/dev/null)"; then
+              logs="$(printf '%s\n' "$result" | jq -r '.logs // empty' | tr -d '\r')"
+              staging_ip="$(printf '%s\n' "$logs" | head -n1 | cut -d'|' -f1 | tr -d '[:space:]')"
+              voting_ip="$(printf '%s\n' "$logs" | head -n1 | cut -d'|' -f2 | tr -d '[:space:]')"
+              if is_private "$staging_ip" && is_private "$voting_ip"; then
+                echo "Backends: staging=$staging_ip voting=$voting_ip (internal Load Balancers)"
+                break
+              fi
+            fi
+            if [[ "$attempt" -eq 30 ]]; then
+              echo "::error::Internal Load Balancer addresses not ready (staging='$staging_ip' voting='$voting_ip')."
+              exit 1
+            fi
+            echo "attempt $attempt: staging='${staging_ip:-pending}' voting='${voting_ip:-pending}' (sleeping 10s)"
+            sleep 10
+          done
+
+          cat > infra/terraform/appgw/backend.auto.tfvars <<EOF
+          backend_ips = {
+            staging = "$staging_ip"
+            voting  = "$voting_ip"
+          }
+          EOF
+          echo "STAGING_BACKEND=$staging_ip" >> "$GITHUB_ENV"
+          echo "VOTING_BACKEND=$voting_ip" >> "$GITHUB_ENV"
+
+      - name: Initialize edge Terraform
+        run: |
+          terraform -chdir=infra/terraform/appgw init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=edge/appgw.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+
+      - name: Validate Terraform
+        run: |
+          terraform fmt -check -recursive infra/terraform
+          terraform -chdir=infra/terraform/appgw validate
+
+      - name: Plan edge infrastructure
+        run: |
+          terraform -chdir=infra/terraform/appgw plan -input=false \
+            -var-file=envs/sandbox.tfvars \
+            -out=tfplan
+          terraform -chdir=infra/terraform/appgw show -no-color tfplan
+
+      - name: Apply edge infrastructure
+        run: terraform -chdir=infra/terraform/appgw apply -input=false -auto-approve tfplan
+
+      - name: Verify both apps through the WAF
+        shell: bash
+        run: |
+          set -euo pipefail
+          staging_host="nw-staging-app.malaysiawest.cloudapp.azure.com"
+          voting_host="nw-voting.malaysiawest.cloudapp.azure.com"
+          rg="rg-nw-sandbox-spoke"
+          staging_ip="$(terraform -chdir=infra/terraform/appgw output -json public_ips | jq -r '.staging')"
+          voting_ip="$(terraform -chdir=infra/terraform/appgw output -json public_ips | jq -r '.voting')"
+
+          echo "Gateways: staging=$staging_ip voting=$voting_ip"
+
+          # 1) the public hostnames must now resolve to the gateway addresses
+          echo "Waiting for the DNS labels to move onto the gateways..."
+          for attempt in $(seq 1 60); do
+            s_resolved="$(getent hosts "$staging_host" | awk '{print $1}' | head -n1 || true)"
+            v_resolved="$(getent hosts "$voting_host" | awk '{print $1}' | head -n1 || true)"
+            if [[ "$s_resolved" == "$staging_ip" && "$v_resolved" == "$voting_ip" ]]; then
+              echo "DNS ok: $staging_host -> $staging_ip, $voting_host -> $voting_ip"
+              break
+            fi
+            if [[ "$attempt" -eq 60 ]]; then
+              echo "::error::DNS did not converge (got '$s_resolved'/'$v_resolved', want '$staging_ip'/'$voting_ip')."
+              exit 1
+            fi
+            echo "attempt $attempt: $staging_host=$s_resolved $voting_host=$v_resolved (sleeping 15s)"
+            sleep 15
+          done
+
+          # 2) every public endpoint, retried while the gateway warms up
+          check() {
+            local url="$1" expect="$2" code="000"
+            for attempt in $(seq 1 30); do
+              code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$url" || echo 000)"
+              if [[ ",$expect," == *",$code,"* ]]; then
+                echo "OK  $code  $url"
+                return 0
+              fi
+              echo "attempt $attempt: $code $url (sleeping 10s)"
+              sleep 10
+            done
+            echo "::error::$url returned $code, expected one of: $expect"
+            return 1
+          }
+          check "https://$staging_host/healthz" "200"
+          check "https://$staging_host/" "200"
+          check "https://$staging_host/argocd/" "200,302"
+          check "https://$voting_host/" "200"
+          check "https://$voting_host/results" "200"
+
+          # 3) plain HTTP must bounce to HTTPS through the gateway listener
+          redirect_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "http://$staging_host/" || echo 000)"
+          echo "HTTP->HTTPS redirect on $staging_host: $redirect_code"
+          if [[ "$redirect_code" != "301" && "$redirect_code" != "308" ]]; then
+            echo "::error::Expected a permanent redirect from http://, got $redirect_code."
+            exit 1
+          fi
+
+          # 4) TLS terminates on the gateway with the Let's Encrypt certificate
+          for host in "$staging_host" "$voting_host"; do
+            issuer="$(echo | openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null \
+              | openssl x509 -noout -issuer 2>/dev/null || true)"
+            echo "TLS issuer for $host: ${issuer:-unknown}"
+            if [[ "${issuer,,}" != *"let's encrypt"* ]]; then
+              echo "::error::Certificate for $host was not issued by Let's Encrypt (got: $issuer)."
+              exit 1
+            fi
+          done
+
+          # 5) backend health of both gateways (probe path + host header)
+          for gw in agw-nw-sandbox-staging agw-nw-sandbox-voting; do
+            health="$(az network application-gateway show-backend-health \
+              --resource-group "$rg" --name "$gw" \
+              --query "backendAddressPools[].backendHttpSettingsCollection[].servers[].health" -o tsv | tr -d '\r')"
+            echo "Backend health $gw: $health"
+            if [[ -z "$health" ]] || [[ "$health" != *"Healthy"* ]] || [[ "$health" == *"Unhealthy"* ]]; then
+              echo "::error::Backend of $gw is not healthy (got: '$health')."
+              exit 1
+            fi
+          done
+
+          # 6) WAF in Prevention mode: a normal vote passes, an XSS probe does not
+          vote_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST -d 'vote=a' "https://$voting_host/" || echo 000)"
+          echo "Vote POST through the WAF: $vote_code"
+          if [[ "$vote_code" != "200" && "$vote_code" != "302" && "$vote_code" != "303" ]]; then
+            echo "::error::Vote POST was rejected by the WAF/backend (HTTP $vote_code)."
+            exit 1
+          fi
+          xss_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+            "https://$voting_host/?q=%3Cscript%3Ealert(1)%3C/script%3E" || echo 000)"
+          echo "XSS probe through the WAF: $xss_code (403 = blocked by OWASP rule)"
+
+          {
+            echo "## App Gateway WAF edge"
+            echo ""
+            echo "| App | Hostname | Gateway IP | Backend | WAF |"
+            echo "| --- | --- | --- | --- | --- |"
+            echo "| sample-app + Argo CD | \`$staging_host\` | $staging_ip | $STAGING_BACKEND (internal ingress-nginx) | Prevention / OWASP 3.2 |"
+            echo "| voting app | \`$voting_host\` | $voting_ip | $VOTING_BACKEND (internal ingress-nginx-voting) | Prevention / OWASP 3.2 |"
+            echo ""
+            echo "- TLS: Let's Encrypt on both hostnames (certs live in Key Vault \`kv-nw-sandbox-233b11\`)"
+            echo "- Backend health: \`agw-nw-sandbox-staging\` + \`agw-nw-sandbox-voting\` = Healthy"
+            echo "- Only the gateways hold public IPs (ingress Load Balancers are internal — 3-PIP regional quota)"
+            echo "- Vote POST: HTTP $vote_code · XSS probe: HTTP $xss_code $([[ "$xss_code" == "403" ]] && echo '(blocked ✓)' || echo '(not matched by a CRS rule)')"
+            echo "- Cost: 2x WAF_v2 capacity 1 ≈ \$0.52/hr, destroyed with the sandbox"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -221,6 +221,12 @@ jobs:
         run: |
           set -euo pipefail
           url="https://$APP_HOSTNAME/healthz"
+          # The public DNS labels are published by the App Gateway edge
+          # workflow; on a fresh build the hostname does not resolve yet.
+          if ! getent hosts "$APP_HOSTNAME" >/dev/null 2>&1; then
+            echo "::notice::$APP_HOSTNAME does not resolve yet — the App Gateway WAF edge workflow publishes the public DNS and verifies the endpoint."
+            exit 0
+          fi
           for attempt in $(seq 1 24); do
             if body="$(curl --fail --silent --show-error --max-time 10 "$url")"; then
               echo "Public HTTPS check succeeded: $body"

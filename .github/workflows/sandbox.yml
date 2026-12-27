@@ -232,6 +232,16 @@ jobs:
           set -euo pipefail
           url="$(terraform -chdir=infra/terraform/root output -raw public_url)"
           echo "Public sandbox endpoint: $url"
+          # The public DNS labels are owned by the App Gateway edge workflow,
+          # which runs after Argo CD and performs the full public verification.
+          # On a fresh build the hostname does not resolve yet — that is
+          # expected here, not a failure.
+          host="$(printf '%s' "$url" | sed -E 's|https?://([^/:]+).*|\1|')"
+          if ! getent hosts "$host" >/dev/null 2>&1; then
+            echo "::notice::$host does not resolve yet — the App Gateway WAF edge workflow publishes the public DNS and verifies the endpoints."
+            echo "SANDBOX_URL=$url" >> "$GITHUB_ENV"
+            exit 0
+          fi
           for attempt in $(seq 1 24); do
             if body="$(curl --fail --silent --show-error --max-time 10 "$url/healthz")"; then
               echo "Public HTTPS check succeeded: $body"
@@ -243,6 +253,13 @@ jobs:
           done
           echo "::error::Public HTTPS health check failed at $url/healthz"
           exit 1
+
+      - name: Export TLS certificates to Key Vault
+        if: steps.targets.outputs.aks_cluster != ''
+        shell: bash
+        # Tolerant mode: the voting app (and its cert) only exists after the
+        # Argo CD pipeline runs — the edge pipeline requires them all later.
+        run: bash scripts/export-tls-to-keyvault.sh
 
       - name: Start the 72-hour expiry window
         run: |
@@ -282,6 +299,41 @@ jobs:
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.9.8
+
+      # Edge layer first: the two WAF gateways live in the root-managed appgw
+      # subnet, so the landing zone cannot be destroyed while they exist.
+      - name: Initialize edge Terraform
+        run: |
+          terraform -chdir=infra/terraform/appgw init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=edge/appgw.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+
+      # backend.auto.tfvars is injected by the edge pipeline on deploy; a
+      # destroy plan still needs the variable to exist (validation requires an
+      # entry per gateway), and the addresses are irrelevant when tearing down.
+      - name: Placeholder edge backend addresses
+        run: |
+          cat > infra/terraform/appgw/backend.auto.tfvars <<'EOF'
+          backend_ips = {
+            staging = "0.0.0.0"
+            voting  = "0.0.0.0"
+          }
+          EOF
+
+      - name: Plan edge destruction
+        run: |
+          terraform -chdir=infra/terraform/appgw plan -destroy -input=false \
+            -var-file=envs/sandbox.tfvars \
+            -out=destroy-edge-plan
+          terraform -chdir=infra/terraform/appgw show -no-color destroy-edge-plan
+
+      - name: Destroy App Gateway edge
+        run: terraform -chdir=infra/terraform/appgw apply -input=false -auto-approve destroy-edge-plan
+
       - name: Initialize Terraform
         run: |
           terraform -chdir=infra/terraform/root init -input=false \

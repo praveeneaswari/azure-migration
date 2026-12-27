@@ -222,6 +222,10 @@ resource "azurerm_network_security_group" "appgw" {
     destination_address_prefix = "*"
   }
   security_rule {
+    # App Gateway v2 management ports. The SOURCE must be Internet: Azure
+    # rejects gateway creation with ApplicationGatewaySubnetInboundTraffic-
+    # BlockedByNetworkSecurityGroup when these ports are only open to the
+    # AzureLoadBalancer tag (the platform reaches them over public addresses).
     name                       = "allow-appgw-v2-mgmt-in"
     priority                   = 105
     direction                  = "Inbound"
@@ -229,7 +233,7 @@ resource "azurerm_network_security_group" "appgw" {
     protocol                   = "Tcp"
     source_port_range          = "*"
     destination_port_range     = "65200-65535"
-    source_address_prefix      = "AzureLoadBalancer"
+    source_address_prefix      = "Internet"
     destination_address_prefix = "*"
   }
   security_rule {
@@ -299,18 +303,18 @@ resource "azurerm_network_security_group" "aks_nodes" {
   dynamic "security_rule" {
     for_each = var.aks_public_lb_enabled ? [1] : []
     content {
-      name                    = "allow-internet-ingress-lb-in"
-      priority                = 105
-      direction               = "Inbound"
-      access                  = "Allow"
-      protocol                = "Tcp"
-      source_port_range       = "*"
+      name              = "allow-internet-ingress-lb-in"
+      priority          = 105
+      direction         = "Inbound"
+      access            = "Allow"
+      protocol          = "Tcp"
+      source_port_range = "*"
       # The AKS-managed LB rules forward internet traffic to the Service
       # ports (80/443) on the node NICs, not to the NodePorts, so both must
       # be open here. Health probes to the NodePorts come from the
       # AzureLoadBalancer service tag and are allowed by rules 110/116.
-      destination_port_ranges = distinct(concat(["80", "443"], var.aks_public_lb_nodeports))
-      source_address_prefix   = "Internet"
+      destination_port_ranges    = distinct(concat(["80", "443"], var.aks_public_lb_nodeports))
+      source_address_prefix      = "Internet"
       destination_address_prefix = "*"
     }
   }

@@ -90,13 +90,13 @@ helm_ingress_args=(
   --set controller.service.externalTrafficPolicy=Cluster
   --set "controller.service.nodePorts.http=$HTTP_NODEPORT"
   --set "controller.service.nodePorts.https=$HTTPS_NODEPORT"
+  # INTERNAL Load Balancer: the subscription allows only 3 public IPs per
+  # region (the AKS outbound SNAT IP already takes one) and the two App
+  # Gateway frontends need the other two. The WAF is therefore the only
+  # public entry point — the edge layer owns the DNS labels too, so
+  # DNS_LABEL/VOTING_DNS_LABEL are accepted here but never applied.
+  --set-string "controller.service.annotations.service\.beta\.kubernetes\.io/azure-load-balancer-internal=true"
 )
-if [[ -n "$DNS_LABEL" ]]; then
-  helm_ingress_args+=(
-    --set-string "controller.service.annotations.service\.beta\.kubernetes\.io/azure-dns-label-name=$DNS_LABEL"
-  )
-fi
-
 helm template ingress-nginx ingress-nginx/ingress-nginx "${helm_ingress_args[@]}" > "$workdir/ingress-nginx.yaml"
 
 helm template cert-manager jetstack/cert-manager \
@@ -174,10 +174,11 @@ invoke_aks "kubectl apply -f ingress-nginx.yaml" "$workdir/ingress-nginx.yaml"
 echo "Stripping appProtocol from the ingress Service (TCP health probes)..."
 invoke_aks "kubectl patch service ingress-nginx-controller -n ingress-nginx -p '{\"spec\":{\"ports\":[{\"port\":80,\"appProtocol\":null},{\"port\":443,\"appProtocol\":null}]}}' && kubectl get service ingress-nginx-controller -n ingress-nginx -o jsonpath='{.spec.ports}'"
 
-# Second public LoadBalancer Service fronting the SAME controller pods. It
-# gets its own public IP and DNS label (nw-voting), so each app keeps its own
-# hostname and certificate while host-based routing dispatches on the shared
-# controller. No appProtocol (TCP probes) — same rationale as above.
+# Second LoadBalancer Service fronting the SAME controller pods, so each app
+# keeps its own hostname and certificate while host-based routing dispatches
+# on the shared controller. INTERNAL like the first one: it gets a private
+# IP (not a public one) and the edge layer serves nw-voting from its own
+# gateway. No appProtocol (TCP probes) — same rationale as above.
 cat > "$workdir/ingress-voting-lb.yaml" <<EOF
 apiVersion: v1
 kind: Service
@@ -188,13 +189,9 @@ metadata:
     app.kubernetes.io/name: ingress-nginx
     app.kubernetes.io/instance: ingress-nginx
     app.kubernetes.io/component: controller
-EOF
-if [[ -n "$VOTING_DNS_LABEL" ]]; then
-  cat >> "$workdir/ingress-voting-lb.yaml" <<EOF
   annotations:
-    service.beta.kubernetes.io/azure-dns-label-name: ${VOTING_DNS_LABEL}
+    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
 EOF
-fi
 cat >> "$workdir/ingress-voting-lb.yaml" <<EOF
 spec:
   type: LoadBalancer
@@ -216,7 +213,7 @@ spec:
       nodePort: ${VOTING_HTTPS_NODEPORT}
 EOF
 
-echo "Applying voting-app ingress LoadBalancer (${VOTING_DNS_LABEL} on ${VOTING_HTTP_NODEPORT}/${VOTING_HTTPS_NODEPORT})..."
+echo "Applying voting-app ingress LoadBalancer (internal — hostname served by the App Gateway; ports ${VOTING_HTTP_NODEPORT}/${VOTING_HTTPS_NODEPORT})..."
 invoke_aks "kubectl apply -f ingress-voting-lb.yaml" "$workdir/ingress-voting-lb.yaml"
 
 echo "Applying cert-manager CRDs ($CERT_MANAGER_CHART_VERSION)..."
@@ -231,7 +228,7 @@ invoke_aks "kubectl rollout status deployment/ingress-nginx-controller -n ingres
 echo "Applying Let's Encrypt ClusterIssuers..."
 invoke_aks "kubectl apply -f cluster-issuers.yaml" "$workdir/cluster-issuers.yaml"
 
-echo "Waiting for both public LoadBalancer IPs (sample app + voting app)..."
+echo "Waiting for both (internal) LoadBalancer IPs (sample app + voting app)..."
 for attempt in $(seq 1 30); do
   result="$(az aks command invoke \
     --resource-group "$AKS_RESOURCE_GROUP" \

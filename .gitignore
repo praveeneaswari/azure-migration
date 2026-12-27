@@ -25,6 +25,8 @@ plan-*.json
 sbom*.cdx.json
 zap-report.*
 *.zip
+# runtime-injected edge backend addresses (the edge pipeline writes these)
+infra/terraform/appgw/backend.auto.tfvars
 
 # --- Secrets (belt and braces — gitleaks is the real gate) ---
 *.pem
