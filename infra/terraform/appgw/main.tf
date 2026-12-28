@@ -55,11 +55,11 @@ module "gateway" {
   key_vault_id  = var.key_vault_id
 }
 
-# The GitHub Actions principal reads/writes pipeline secrets in this vault
-# (argocd-repo-token, argocd-admin-password, the TLS PFX files).
-resource "azurerm_role_assignment" "kv_secrets_officer" {
-  scope                = var.key_vault_id
-  role_definition_name = "Key Vault Secrets Officer"
-  principal_id         = var.github_actions_principal_id
-  principal_type       = "ServicePrincipal"
-}
+# NOTE: no Key Vault role assignment for the pipeline identity lives here.
+# The landing-zone stack (module.security.kv_secrets_officer) already grants
+# Key Vault Secrets Officer to the deploying identity — which in CI is the
+# very principal this stack used to target — so a second identical assignment
+# fails the apply with RoleAssignmentExists (409). The pipeline provably
+# holds the grant before the edge runs: the sandbox and Argo CD workflows
+# already write to this vault (TLS PFX exports, argocd secrets) as that
+# identity, and this workflow's own export step succeeds on that basis.

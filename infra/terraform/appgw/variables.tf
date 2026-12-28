@@ -24,11 +24,6 @@ variable "key_vault_id" {
   description = "Key Vault holding the TLS PFX secrets and the pipeline secrets."
 }
 
-variable "github_actions_principal_id" {
-  type        = string
-  description = "Object id of the GitHub Actions service principal (secrets officer for pipeline secrets)."
-}
-
 variable "capacity" {
   type        = number
   default     = 1

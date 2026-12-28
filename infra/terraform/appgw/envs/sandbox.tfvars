@@ -12,8 +12,7 @@ location  = "malaysiawest"
 rg_name   = "rg-nw-sandbox-spoke"
 subnet_id = "/subscriptions/233b1170-5d00-410b-819b-ee768b1873e4/resourceGroups/rg-nw-sandbox-spoke/providers/Microsoft.Network/virtualNetworks/vnet-nw-sandbox-spoke/subnets/appgw"
 
-key_vault_id                = "/subscriptions/233b1170-5d00-410b-819b-ee768b1873e4/resourceGroups/rg-nw-sandbox-security/providers/Microsoft.KeyVault/vaults/kv-nw-sandbox-233b11"
-github_actions_principal_id = "f7a8585e-530d-4734-95dc-3c982ca04ed2"
+key_vault_id = "/subscriptions/233b1170-5d00-410b-819b-ee768b1873e4/resourceGroups/rg-nw-sandbox-security/providers/Microsoft.KeyVault/vaults/kv-nw-sandbox-233b11"
 
 # 2x WAF_v2 capacity 1 ≈ $0.52/hr standing — destroyed with the sandbox.
 capacity = 1
