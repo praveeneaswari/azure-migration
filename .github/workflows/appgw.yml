@@ -43,6 +43,47 @@ jobs:
         with:
           terraform_version: 1.9.8
 
+      - name: Return ingress Load Balancers to internal
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The bootstrap phase (sandbox + Argo CD) runs the two ingress
+          # Services PUBLIC with the DNS labels so Let's Encrypt HTTP-01 can
+          # issue both certificates — a fresh build has no edge yet, and the
+          # labels have to exist somewhere before the gateways claim them.
+          # Now that the certs are in the cluster, both Services go back to
+          # internal and release their public IPs and labels, freeing the
+          # subscription's last two public IPs for the gateway frontends.
+          result="$(az aks command invoke \
+            --resource-group rg-nw-sandbox-spoke \
+            --name aks-nw-sandbox \
+            --command "kubectl annotate service ingress-nginx-controller -n ingress-nginx service.beta.kubernetes.io/azure-dns-label-name- || true; kubectl annotate service ingress-nginx-controller -n ingress-nginx service.beta.kubernetes.io/azure-load-balancer-internal=true; kubectl annotate service ingress-nginx-controller-voting -n ingress-nginx service.beta.kubernetes.io/azure-dns-label-name- || true; kubectl annotate service ingress-nginx-controller-voting -n ingress-nginx service.beta.kubernetes.io/azure-load-balancer-internal=true" \
+            --output json)"
+          printf '%s\n' "$result" | jq -r '.logs // empty'
+          exit_code="$(printf '%s\n' "$result" | jq -r '.exitCode // empty')"
+          if [[ ! "$exit_code" =~ ^[0-9]+$ ]] || [[ "$exit_code" -ne 0 ]]; then
+            echo "::error::Could not flip the ingress Services to internal (exitCode=${exit_code:-missing})."
+            exit "${exit_code:-1}"
+          fi
+
+          # AKS releases the two public IPs only after the Services
+          # reconcile; the gateways need them (3-PIP regional quota), so
+          # wait for the node resource group to hold only the SNAT address.
+          mc_rg="$(az aks show --resource-group rg-nw-sandbox-spoke --name aks-nw-sandbox --query nodeResourceGroup -o tsv)"
+          for attempt in $(seq 1 30); do
+            pip_count="$(az network public-ip list --resource-group "$mc_rg" --query 'length(@)' -o tsv)"
+            if [[ "$pip_count" == "1" ]]; then
+              echo "Ingress public IPs released — only the AKS SNAT address remains in $mc_rg."
+              break
+            fi
+            if [[ "$attempt" -eq 30 ]]; then
+              echo "::error::Public IPs were not released in $mc_rg (count=$pip_count); the gateways would exceed the regional quota."
+              exit 1
+            fi
+            echo "attempt $attempt: $pip_count public IP(s) left in $mc_rg (sleeping 10s)"
+            sleep 10
+          done
+
       - name: Export TLS certificates to Key Vault
         shell: bash
         run: |
