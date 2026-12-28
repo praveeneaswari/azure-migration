@@ -66,21 +66,40 @@ jobs:
             exit "${exit_code:-1}"
           fi
 
-          # AKS releases the two public IPs only after the Services
-          # reconcile; the gateways need them (3-PIP regional quota), so
-          # wait for the node resource group to hold only the SNAT address.
-          mc_rg="$(az aks show --resource-group rg-nw-sandbox-spoke --name aks-nw-sandbox --query nodeResourceGroup -o tsv)"
+          # AKS releases the two public IPs as the Services reconcile; wait
+          # until both status addresses are private again. The node resource
+          # group is not readable by the pipeline identity (it is not one of
+          # the bootstrap-managed RGs), so the Services' own status is the
+          # signal — the backend-resolution step re-checks the same thing,
+          # and PIP deletion rides the same reconcile that flips the VIPs.
+          is_private() {
+            case "$1" in
+              10.*|192.168.*) return 0 ;;
+              172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+          staging_ip=""
+          voting_ip=""
           for attempt in $(seq 1 30); do
-            pip_count="$(az network public-ip list --resource-group "$mc_rg" --query 'length(@)' -o tsv)"
-            if [[ "$pip_count" == "1" ]]; then
-              echo "Ingress public IPs released — only the AKS SNAT address remains in $mc_rg."
-              break
+            if result="$(az aks command invoke \
+              --resource-group rg-nw-sandbox-spoke \
+              --name aks-nw-sandbox \
+              --command "kubectl get svc ingress-nginx-controller -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}' && echo '|' && kubectl get svc ingress-nginx-controller-voting -n ingress-nginx -o jsonpath='{.status.loadBalancer.ingress[0].ip}'" \
+              --output json 2>/dev/null)"; then
+              logs="$(printf '%s\n' "$result" | jq -r '.logs // empty' | tr -d '\r')"
+              staging_ip="$(printf '%s\n' "$logs" | head -n1 | cut -d'|' -f1 | tr -d '[:space:]')"
+              voting_ip="$(printf '%s\n' "$logs" | head -n1 | cut -d'|' -f2 | tr -d '[:space:]')"
+              if is_private "$staging_ip" && is_private "$voting_ip"; then
+                echo "Ingress Services are internal again ($staging_ip / $voting_ip) — their public IPs and DNS labels are released."
+                break
+              fi
             fi
             if [[ "$attempt" -eq 30 ]]; then
-              echo "::error::Public IPs were not released in $mc_rg (count=$pip_count); the gateways would exceed the regional quota."
+              echo "::error::Ingress Services did not return to internal (staging='$staging_ip' voting='$voting_ip'); the gateways would exceed the regional public-IP quota."
               exit 1
             fi
-            echo "attempt $attempt: $pip_count public IP(s) left in $mc_rg (sleeping 10s)"
+            echo "attempt $attempt: staging='${staging_ip:-pending}' voting='${voting_ip:-pending}' (sleeping 10s)"
             sleep 10
           done
 
