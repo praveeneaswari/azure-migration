@@ -32,11 +32,14 @@ locals {
     "36243c78-bf99-498c-9df9-86d9f8d28608", # Resource Policy Contributor
     "ba92f5b4-2d11-453d-a403-e96b0029c9fe", # Storage Blob Data Contributor
     "7f951dda-4ed3-4680-a7ca-43fe172d538d", # AcrPull
-    "4abbcc35-e782-43d8-92c5-2d3f1bd2253f", # Azure Kubernetes Service RBAC Cluster Admin
+    "4abbcc35-e782-43d8-92c5-2d3f1bd2253f", # Azure Kubernetes Service Cluster User Role
     "4633458b-17de-408a-b874-0445c86b69e6", # Key Vault Secrets User
     "b86a8fe4-44ce-4948-aee5-eccb2c155cd7", # Key Vault Secrets Officer
     "4d97b98b-1d4f-4787-a291-c67834d212e7", # Network Contributor
     "a4417e6f-fecd-4de8-b567-7b0420556985", # Key Vault Certificates Officer
+    "acdd72a7-3385-48ef-bd42-f606fba81ae7", # Reader (GitHub actions acr_reader)
+    "a7ffa36f-339b-4b5c-8bdf-e2c188b2c0eb", # Azure Kubernetes Service RBAC Writer (app_writer)
+    "b1ff04bb-8a4e-4dc4-8eb5-8693973ce19b", # Azure Kubernetes Service RBAC Cluster Admin (Argo CD bootstrap)
   ]
   github_rbac_admin_role_definition_id = "f58310d9-a9f6-439a-9e8d-f62e7b41a168"
 }
