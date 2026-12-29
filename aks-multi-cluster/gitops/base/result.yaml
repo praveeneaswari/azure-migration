@@ -1,0 +1,60 @@
+# Result tally (Node.js) — renders the live bar chart at "/results".
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: result
+  namespace: voting
+  labels:
+    app: result
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: result
+  template:
+    metadata:
+      labels:
+        app: result
+    spec:
+      containers:
+        - name: result
+          # Upstream publishes no versioned tags for the app images.
+          image: dockersamples/examplevotingapp_result:latest
+          ports:
+            - name: http
+              containerPort: 80
+          resources:
+            requests:
+              cpu: 1m # floor request — see vote.yaml for the quota rationale
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          # The UI lives at /results; "/" is not guaranteed to answer 200, so
+          # readiness is a plain TCP check on the listening port.
+          readinessProbe:
+            tcpSocket:
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 80
+            initialDelaySeconds: 15
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: result
+  namespace: voting
+  labels:
+    app: result
+spec:
+  type: ClusterIP
+  selector:
+    app: result
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80

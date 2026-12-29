@@ -1,0 +1,10 @@
+# Prod overlay — the voting app on the public Load Balancer with a
+# Let's Encrypt certificate for the nw-mcprod DNS label.
+# Render check: kubectl kustomize aks-multi-cluster/gitops/prod
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../base
+  - ingress.yaml
+  - results-ingress.yaml

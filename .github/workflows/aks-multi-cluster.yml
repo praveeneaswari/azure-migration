@@ -1,0 +1,392 @@
+name: Aks multi-cluster environment
+
+# Builds the dev cluster (Terraform), deploys the voting app to it through
+# Argo CD, and — only if that succeeds — repeats the exercise for prod.
+# Git is the source of truth afterwards: pushes under aks-multi-cluster/gitops
+# are picked up by each cluster's Argo CD automatically (poll interval), and
+# pushes under aks-multi-cluster/terraform re-run this pipeline.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "aks-multi-cluster/**"
+      - ".github/workflows/aks-multi-cluster.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "aks-multi-cluster/**"
+      - ".github/workflows/aks-multi-cluster.yml"
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Deploy the environments or destroy them now
+        type: choice
+        options:
+          - deploy
+          - destroy
+        default: deploy
+        required: true
+      confirm_changes:
+        description: Apply the reviewed Terraform plan (otherwise plan only)
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: aks-multi-cluster
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate GitOps manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Render Kustomize overlays
+        run: |
+          set -euo pipefail
+          kubectl kustomize aks-multi-cluster/gitops/dev > /dev/null
+          kubectl kustomize aks-multi-cluster/gitops/prod > /dev/null
+          echo "dev and prod render cleanly with kustomize."
+
+      - name: YAML syntax check
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet pyyaml
+          python - <<'PY'
+          import glob
+          import yaml
+
+          for path in sorted(glob.glob("aks-multi-cluster/**/*.yaml", recursive=True)):
+              with open(path, encoding="utf-8") as fh:
+                  docs = [d for d in yaml.safe_load_all(fh) if d]
+              if not docs:
+                  raise SystemExit(f"{path}: no YAML documents found")
+              print(f"OK {path} ({len(docs)} document(s))")
+          PY
+
+      - name: Shell syntax check
+        run: |
+          set -euo pipefail
+          for script in aks-multi-cluster/scripts/*.sh; do
+            bash -n "$script"
+            echo "OK $script"
+          done
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Terraform fmt, init and validate
+        run: |
+          set -euo pipefail
+          terraform fmt -check -recursive aks-multi-cluster/terraform
+          for stack in bootstrap dev prod; do
+            terraform -chdir="aks-multi-cluster/terraform/$stack" init -backend=false -input=false >/dev/null
+            terraform -chdir="aks-multi-cluster/terraform/$stack" validate
+          done
+
+  dev:
+    name: Build dev cluster and app
+    needs: validate
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: sandbox
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+      # Scripts talk to the cluster exclusively through `az aks command invoke`.
+      AKS_RESOURCE_GROUP: rg-mcdev
+      AKS_CLUSTER_NAME: aks-mc-dev
+      # Pushes apply automatically; a manual run only applies when the
+      # operator ticks confirm_changes (same contract as sandbox.yml).
+      APPLY: ${{ github.event_name == 'push' || inputs.confirm_changes == true }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Initialize Terraform
+        run: |
+          terraform -chdir=aks-multi-cluster/terraform/dev init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=multi-cluster/dev.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+
+      - name: Plan
+        run: |
+          terraform -chdir=aks-multi-cluster/terraform/dev plan -input=false -out=dev.tfplan
+          terraform -chdir=aks-multi-cluster/terraform/dev show -no-color dev.tfplan
+
+      - name: Apply
+        id: apply
+        if: env.APPLY == 'true'
+        run: |
+          terraform -chdir=aks-multi-cluster/terraform/dev apply -input=false dev.tfplan
+          echo "applied=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install NGINX Ingress (internal Load Balancer)
+        if: env.APPLY == 'true'
+        id: ingress
+        run: bash aks-multi-cluster/scripts/install-ingress.sh
+        env:
+          LB_MODE: internal
+
+      - name: Install Argo CD
+        if: env.APPLY == 'true'
+        run: bash aks-multi-cluster/scripts/install-argocd.sh
+        env:
+          ARGOCD_GITHUB_TOKEN: ${{ secrets.ARGOCD_GITHUB_TOKEN }}
+
+      - name: Apply the voting-app Application CR
+        if: env.APPLY == 'true'
+        run: bash aks-multi-cluster/scripts/apply-application.sh
+        env:
+          APPLICATION_FILE: aks-multi-cluster/gitops/argocd/application-dev.yaml
+
+      - name: Wait for the app to sync and go healthy
+        if: env.APPLY == 'true'
+        run: bash aks-multi-cluster/scripts/wait-synced.sh
+
+      - name: Verify the endpoint from inside the cluster
+        if: env.APPLY == 'true'
+        run: bash aks-multi-cluster/scripts/verify-dev.sh
+        env:
+          LB_IP: ${{ steps.ingress.outputs.lb_ip }}
+
+      - name: Add deployment summary
+        if: success()
+        env:
+          LB_IP: ${{ steps.ingress.outputs.lb_ip }}
+        run: |
+          set -euo pipefail
+          if [[ "$APPLY" != "true" ]]; then
+            echo "## Aks multi-cluster environment — dev (plan only)" >> "$GITHUB_STEP_SUMMARY"
+            echo "confirm_changes was not set, so nothing was deployed. Re-run with it ticked to apply." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "## Aks multi-cluster environment — dev"
+            echo "- Cluster \`aks-mc-dev\` in \`rg-mcdev\`: private API server, 1 x Standard_D2s_v5 system node"
+            echo "- Argo CD v3.6.7, Application \`voting-app\` -> \`aks-multi-cluster/gitops/dev\` (auto-sync, prune, self-heal)"
+            echo "- App on the internal Load Balancer only: http://${LB_IP}/ (no public IP exists in dev)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect diagnostics on failure
+        if: failure()
+        continue-on-error: true
+        run: |
+          az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl -n argocd get application voting-app -o yaml 2>/dev/null; kubectl get nodes -o wide; kubectl -n argocd get pods -o wide; kubectl -n ingress-nginx get pods,svc -o wide; kubectl -n voting get pods,ingress -o wide; kubectl -n voting get events --sort-by=.lastTimestamp | tail -n 30" \
+            --output json | jq -r '.logs // empty'
+
+  prod:
+    name: Build prod cluster and app
+    needs: [validate, dev]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: sandbox
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+      AKS_RESOURCE_GROUP: rg-mcprod
+      AKS_CLUSTER_NAME: aks-mc-prod
+      APPLY: ${{ github.event_name == 'push' || inputs.confirm_changes == true }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Initialize Terraform
+        run: |
+          terraform -chdir=aks-multi-cluster/terraform/prod init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=multi-cluster/prod.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+
+      - name: Plan
+        run: |
+          terraform -chdir=aks-multi-cluster/terraform/prod plan -input=false -out=prod.tfplan
+          terraform -chdir=aks-multi-cluster/terraform/prod show -no-color prod.tfplan
+
+      - name: Apply
+        id: apply
+        if: env.APPLY == 'true'
+        run: |
+          terraform -chdir=aks-multi-cluster/terraform/prod apply -input=false prod.tfplan
+          echo "applied=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install NGINX Ingress (public Load Balancer + cert-manager)
+        if: env.APPLY == 'true'
+        id: ingress
+        run: bash aks-multi-cluster/scripts/install-ingress.sh
+        env:
+          LB_MODE: public
+          DNS_LABEL: nw-mcprod
+          TLS_ENABLED: "true"
+
+      - name: Install Argo CD
+        if: env.APPLY == 'true'
+        run: bash aks-multi-cluster/scripts/install-argocd.sh
+        env:
+          ARGOCD_GITHUB_TOKEN: ${{ secrets.ARGOCD_GITHUB_TOKEN }}
+
+      - name: Apply the voting-app Application CR
+        if: env.APPLY == 'true'
+        run: bash aks-multi-cluster/scripts/apply-application.sh
+        env:
+          APPLICATION_FILE: aks-multi-cluster/gitops/argocd/application-prod.yaml
+
+      - name: Wait for the app to sync and go healthy
+        if: env.APPLY == 'true'
+        run: bash aks-multi-cluster/scripts/wait-synced.sh
+
+      - name: Verify TLS and the public endpoint from the runner
+        if: env.APPLY == 'true'
+        run: bash aks-multi-cluster/scripts/verify-prod.sh
+        env:
+          HOSTNAME: nw-mcprod.malaysiawest.cloudapp.azure.com
+          LB_IP: ${{ steps.ingress.outputs.lb_ip }}
+
+      - name: Add deployment summary
+        if: success()
+        env:
+          LB_IP: ${{ steps.ingress.outputs.lb_ip }}
+        run: |
+          set -euo pipefail
+          if [[ "$APPLY" != "true" ]]; then
+            echo "## Aks multi-cluster environment — prod (plan only)" >> "$GITHUB_STEP_SUMMARY"
+            echo "confirm_changes was not set, so nothing was deployed. Re-run with it ticked to apply." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "## Aks multi-cluster environment — prod"
+            echo "- Cluster \`aks-mc-prod\` in \`rg-mcprod\`: public API server, 1 x Standard_D2s_v5 system node"
+            echo "- Argo CD v3.6.7, Application \`voting-app\` -> \`aks-multi-cluster/gitops/prod\` (auto-sync, prune, self-heal)"
+            echo "- Public Load Balancer IP: ${LB_IP} (DNS label \`nw-mcprod\`)"
+            echo "- Ballot: https://nw-mcprod.malaysiawest.cloudapp.azure.com/"
+            echo "- Live tally: https://nw-mcprod.malaysiawest.cloudapp.azure.com/results"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect diagnostics on failure
+        if: failure()
+        continue-on-error: true
+        run: |
+          az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER_NAME" \
+            --command "kubectl -n argocd get application voting-app -o yaml 2>/dev/null; kubectl get nodes -o wide; kubectl -n argocd get pods -o wide; kubectl -n ingress-nginx get pods,svc -o wide; kubectl -n cert-manager get pods -o wide; kubectl -n voting get pods,ingress,secrets -o wide; kubectl -n voting get events --sort-by=.lastTimestamp | tail -n 30" \
+            --output json | jq -r '.logs // empty'
+
+  destroy:
+    name: Destroy both clusters
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'destroy' && inputs.confirm_changes == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: sandbox-destroy
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      # Prod first: reverse of the build order. The stacks only own their
+      # clusters — bootstrap (state backend, resource groups, grants) survives.
+      - name: Destroy prod
+        run: |
+          set -euo pipefail
+          terraform -chdir=aks-multi-cluster/terraform/prod init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=multi-cluster/prod.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+          terraform -chdir=aks-multi-cluster/terraform/prod plan -destroy -input=false -out=destroy.tfplan
+          terraform -chdir=aks-multi-cluster/terraform/prod show -no-color destroy.tfplan
+          terraform -chdir=aks-multi-cluster/terraform/prod apply -input=false destroy.tfplan
+
+      - name: Destroy dev
+        run: |
+          set -euo pipefail
+          terraform -chdir=aks-multi-cluster/terraform/dev init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=multi-cluster/dev.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+          terraform -chdir=aks-multi-cluster/terraform/dev plan -destroy -input=false -out=destroy.tfplan
+          terraform -chdir=aks-multi-cluster/terraform/dev show -no-color destroy.tfplan
+          terraform -chdir=aks-multi-cluster/terraform/dev apply -input=false destroy.tfplan
+
+      - name: Add destroy summary
+        if: success()
+        run: |
+          {
+            echo "## Aks multi-cluster environment — destroyed"
+            echo "- \`aks-mc-prod\` and \`aks-mc-dev\` removed (Terraform destroy)."
+            echo "- Bootstrap (state backend, \`rg-mcdev\`/\`rg-mcprod\`, service-principal grants) intentionally kept."
+          } >> "$GITHUB_STEP_SUMMARY"

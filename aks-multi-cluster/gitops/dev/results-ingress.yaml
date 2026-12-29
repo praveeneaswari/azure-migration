@@ -1,0 +1,27 @@
+# Dev tally page under /results — same rewrite trick as prod: the result app
+# serves its page only at "/", so the prefix is rewritten away before
+# proxying ($1 = separator, $2 = rest; "/results" -> "/"). Separate Ingress
+# on purpose: rewrite-target applies to every path in an ingress, and the
+# vote paths must not be rewritten.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: voting-results
+  namespace: voting
+  labels:
+    app.kubernetes.io/name: example-voting-app
+    app.kubernetes.io/managed-by: argocd
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+spec:
+  ingressClassName: nginx
+  rules:
+    - http:
+        paths:
+          - path: /results(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: result
+                port:
+                  number: 80

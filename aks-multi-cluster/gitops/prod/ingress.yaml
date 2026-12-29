@@ -1,0 +1,66 @@
+# Prod entry point — public host on the ingress-nginx Load Balancer (Azure
+# DNS label "nw-mcprod" set by the install-ingress script), TLS terminated
+# by cert-manager's Let's Encrypt HTTP-01 solver.
+#
+# The upstream result page hard-codes absolute root paths for its assets
+# (/stylesheets, /socket.io.js, /angular.min.js, /app.js) and connects to
+# socket.io at /socket.io — none of which the vote app serves — so they are
+# routed straight to the result service here.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: voting
+  namespace: voting
+  labels:
+    app.kubernetes.io/name: example-voting-app
+    app.kubernetes.io/managed-by: argocd
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - nw-mcprod.malaysiawest.cloudapp.azure.com
+      secretName: voting-tls
+  rules:
+    - host: nw-mcprod.malaysiawest.cloudapp.azure.com
+      http:
+        paths:
+          # /socket.io Prefix also matches /socket.io.js (the client bundle
+          # served by express.static from the result views directory).
+          - path: /socket.io
+            pathType: Prefix
+            backend:
+              service:
+                name: result
+                port:
+                  number: 80
+          - path: /stylesheets
+            pathType: Prefix
+            backend:
+              service:
+                name: result
+                port:
+                  number: 80
+          - path: /angular.min.js
+            pathType: Prefix
+            backend:
+              service:
+                name: result
+                port:
+                  number: 80
+          - path: /app.js
+            pathType: Prefix
+            backend:
+              service:
+                name: result
+                port:
+                  number: 80
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: vote
+                port:
+                  number: 80
